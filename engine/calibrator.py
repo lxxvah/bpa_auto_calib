@@ -31,6 +31,10 @@ class Calibrator:
         self.offset_limit = float(self.cfg["timing"].get("bpa_offset_limit", 1.5))
         self.loop_delay = self.cfg["timing"].get("dut_loop_delay", 1.0)
         self.max_attempts = int(self.cfg.get("compare", {}).get("retry", 2)) + 1
+        self.calib_func = int(self.cfg["dut"].get("calib_func", 7))
+        self.calib_ctrl = int(self.cfg["dut"].get("calib_ctrl", 102))
+        self.read_func = int(self.cfg["dut"].get("read_func", 7))
+        self.read_ctrl = int(self.cfg["dut"].get("read_ctrl", 0x65))
 
     def _u(self, *msg):
         self.ui_q.put(msg)
@@ -124,7 +128,7 @@ class Calibrator:
                 self._stop_bpa()
                 return self._fail_point(target)
         else:
-            packed = P.pkt_pack(7, 102, P.mmhg_to_le_bytes(target))
+            packed = P.pkt_pack(self.calib_func, self.calib_ctrl, P.mmhg_to_le_bytes(target))
             if packed is None:
                 self._u("progress", f"❌ 无法构造 calib 帧 (target={target})")
                 self._stop_bpa()
@@ -149,10 +153,7 @@ class Calibrator:
                 self.dut.clear_rx()
                 self.dut.write(bytes.fromhex(self.cfg["dut"]["start_cmd"]))
 
-                func = self.cfg["dut"].get("read_func", 7)
-                ctrl = self.cfg["dut"].get("read_ctrl", 0x65)
-
-                fr = self.dut.wait_frame(func, ctrl, self.read_timeout, abort_evt=self.abort)
+                fr = self.dut.wait_frame(self.read_func, self.read_ctrl, self.read_timeout, abort_evt=self.abort)
                 dut_reply = P.parse_read_pressure(fr)
 
                 if dut_reply is not None:
@@ -191,7 +192,8 @@ class Calibrator:
             points = []
             for p in self.cfg["points"]:
                 if p.get("enabled", False):
-                    cmd = p.get("calib_cmd") or P.pkt_pack(7, 102, P.mmhg_to_le_bytes(p["mmhg"]))
+                    cmd = p.get("calib_cmd") or P.pkt_pack(
+                        self.calib_func, self.calib_ctrl, P.mmhg_to_le_bytes(p["mmhg"]))
                     if isinstance(cmd, bytes):
                         cmd_hex = cmd.hex().upper()
                     elif cmd:

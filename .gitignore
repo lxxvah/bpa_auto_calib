@@ -13,8 +13,7 @@ dist_single/
 *.log
 crash_*.log
 config/dut_cache.json
-reports/auto/
-reports/semi/
+reports/
 
 # IDE
 .vscode/

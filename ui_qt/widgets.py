@@ -1,7 +1,78 @@
 # ui_qt/widgets.py
-from PySide6.QtWidgets import QFrame, QPushButton, QGraphicsDropShadowEffect, QLabel
-from PySide6.QtGui import QPainter, QPainterPath, QColor, QLinearGradient
+from PySide6.QtWidgets import (QFrame, QPushButton, QGraphicsDropShadowEffect,
+                              QLabel, QSizePolicy)
+from PySide6.QtGui import (QPainter, QPainterPath, QColor, QLinearGradient,
+                           QFont, QFontMetrics)
 from PySide6.QtCore import Qt, QRectF
+
+
+class ShrinkLabel(QLabel):
+    """单行文本标签：宽度不足时自动缩小字号，缩到最小仍放不下则右侧省略。"""
+
+    def __init__(self, text="", size=12, min_size=8, color="#6E6E73",
+                 family="Microsoft YaHei", parent=None):
+        super().__init__(parent)
+        self._base_size = size
+        self._min_size = min_size
+        self._color = color
+        self._family = family
+        self._full_text = text or ""
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(24)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self._apply()
+
+    def setText(self, text):
+        self._full_text = "" if text is None else str(text)
+        self._apply()
+
+    def text(self):
+        return self._full_text
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply()
+
+    def _apply(self):
+        avail = max(0, self.width() - 2)
+        size = self._base_size
+        # 从基准字号开始，逐级缩小直到放得下
+        while size > self._min_size:
+            fm = QFontMetrics(self._font(size))
+            if fm.horizontalAdvance(self._full_text) <= avail:
+                break
+            size -= 1
+
+        font = self._font(size)
+        fm = QFontMetrics(font)
+        self.setStyleSheet(
+            f"color: {self._color}; background: transparent; border: none;"
+            f"font-family: '{self._family}'; font-size: {size}px;"
+        )
+        if avail > 0 and fm.horizontalAdvance(self._full_text) > avail:
+            super().setText(fm.elidedText(self._full_text, Qt.ElideRight, avail))
+            self.setToolTip(self._full_text)
+        else:
+            super().setText(self._full_text)
+            self.setToolTip("")
+
+    def _font(self, size):
+        f = QFont(self._family)
+        f.setPixelSize(size)
+        return f
+
+
+def device_identity_text(ident):
+    """把 MAC / 版本拼成一行，供各界面统一显示。"""
+    ident = ident or {}
+    mac = ident.get("mac") or "未知"
+    ver = ident.get("dut_ver") or "未知"
+    extra = ident.get("dut_extra") or ""
+    text = f"MAC: {mac}    版本: {ver}"
+    if extra:
+        text += f" ({extra})"
+    return text
+
 
 class GlassCard(QFrame):
     """带柔和阴影的高级圆角卡片"""

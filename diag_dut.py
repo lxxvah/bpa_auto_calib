@@ -2,14 +2,20 @@
 # 用法：python diag_dut.py
 # 并发扫描所有串口，逐个打印原始字节，最后汇总"哪个端口握手成功"
 
+import os
+import json
 import time
 import queue
 import threading
 import serial
 from serial.tools import list_ports
 
-BAUD = 115200
-ENTER_CMD = bytes.fromhex("EF02070156C0FE")
+_CFG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "config.json")
+with open(_CFG_PATH, "r", encoding="utf-8") as _f:
+    _DUT_CFG = json.load(_f)["dut"]
+
+BAUD = _DUT_CFG["baud"]
+ENTER_CMD = bytes.fromhex(_DUT_CFG["enter_factory"])
 TIMEOUT = 1.5
 READ_CHUNK = 256
 

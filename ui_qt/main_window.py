@@ -11,7 +11,7 @@ from PySide6.QtCore import QTimer, Qt, QMetaObject, Slot, Signal
 from PySide6.QtGui import QIntValidator, QAction, QDoubleValidator
 
 import config_store
-from ui_qt.widgets import GlassCard, MacButton
+from ui_qt.widgets import GlassCard, MacButton, ShrinkLabel, device_identity_text
 from device.bpa_service import BPAService
 from device.dut_service import DutService
 from engine.calibrator import Calibrator
@@ -71,7 +71,7 @@ class MainWindow(QMainWindow):
         self._cleanup_thread = None
 
         self.bpa_srv = BPAService(self.ui_q)
-        self.dut_srv = DutService()
+        self.dut_srv = DutService(self.cfg["dut"]["baud"], self.cfg["dut"]["exit_factory"])
         self.dut_srv.ui_lost_cb = lambda: self.ui_q.put(("dut_lost",))
 
         self.debug_win = None
@@ -202,7 +202,7 @@ class MainWindow(QMainWindow):
             return
         
         tol = self.cfg["compare"]["tol_mmhg"]
-        self.semi_auto_win = SemiAutoWindow(self.dut_srv, tol)
+        self.semi_auto_win = SemiAutoWindow(self.dut_srv, tol, self.cfg["dut"])
         
         # 绑定关闭恢复信号
         self.semi_auto_win.setAttribute(Qt.WA_DeleteOnClose)
@@ -289,8 +289,8 @@ class MainWindow(QMainWindow):
         dut_row.addWidget(self.btn_connect_dut)
         dut_row.addWidget(self.btn_exit_dut)
         dut_box.addLayout(dut_row)
-        self.dut_info = QLabel("MAC: 未知")
-        self.dut_info.setStyleSheet("color: #0071E3; font-size: 12px; font-family: Consolas;")
+        self.dut_info = ShrinkLabel(device_identity_text(self._dev_identity),
+                                    size=12, min_size=8, color="#0071E3")
         dut_box.addWidget(self.dut_info)
         dev_lay.addLayout(dut_box)
         main_layout.addWidget(dev_card)
@@ -437,6 +437,10 @@ class MainWindow(QMainWindow):
                 abort_flag=self._report_aborted,
             )
             self._log(f"📄 自动化校准报告已保存: {info['html']}")
+            if info.get("pdf"):
+                self._log(f"📄 PDF 报告: {info['pdf']}")
+            else:
+                self._log("⚠ PDF 未生成（缺少 reportlab 依赖），HTML/JSON 报告不受影响")
             self._report_start_ts = None
         except Exception as e:
             self._log(f"⚠ 生成自动化报告失败: {e}")
@@ -444,11 +448,11 @@ class MainWindow(QMainWindow):
     def _apply_disconnected_ui(self):
         self.dut_dot.setStyleSheet("color: #C7C7CC; font-size: 16px;")
         self.dut_lbl.setText("未识别")
-        self.dut_info.setText("MAC: 未知")
-        self.btn_exit_dut.setEnabled(False)
         self._dev_identity["mac"] = "未知"
         self._dev_identity["dut_ver"] = "未知"
         self._dev_identity["dut_extra"] = ""
+        self.dut_info.setText(device_identity_text(self._dev_identity))
+        self.btn_exit_dut.setEnabled(False)
         self._check_ready()
 
     @Slot(int, int, str)
@@ -709,8 +713,7 @@ class MainWindow(QMainWindow):
                     for line in logs:
                         self._log(line)
                     self._dev_identity.update(ident)
-                    if ident.get("mac") and ident["mac"] != "未知":
-                        self.dut_info.setText(f"MAC: {ident['mac']}")
+                    self.dut_info.setText(device_identity_text(self._dev_identity))
                     self._check_ready()
                 elif cmd in ("dut_disconnected", "dut_lost"):
                     self._apply_disconnected_ui()
@@ -840,7 +843,7 @@ class MainWindow(QMainWindow):
         self._log("正在扫描并进入产测...")
         self.dut_dot.setStyleSheet("color: #FF9500; font-size: 16px;")
         self.dut_lbl.setText("正在扫描...")
-        self.dut_info.setText("MAC: 未知")
+        self.dut_info.setText(device_identity_text(self._dev_identity))
 
         enter_cmd = bytes.fromhex(self.cfg["dut"]["enter_factory"])
 
@@ -864,7 +867,7 @@ class MainWindow(QMainWindow):
         logs = []
         try:
             # 读 MAC (0x90)
-            mac_fr = self.dut_srv.send_cmd("EF020790976CFE", 0x07, 0x90, 1.5)
+            mac_fr = self.dut_srv.send_cmd(self.cfg["dut"]["read_mac"], 0x07, 0x90, 1.5)
             if mac_fr:
                 mac_info = P.parse_mac(mac_fr)
                 if mac_info:
@@ -876,7 +879,7 @@ class MainWindow(QMainWindow):
                 logs.append("⚠ 0x90 无回帧，MAC 记为未知")
 
             # 读版本 (0x72)
-            ver_fr = self.dut_srv.send_cmd("EF0205721645FE", 0x05, 0x72, 1.5)
+            ver_fr = self.dut_srv.send_cmd(self.cfg["dut"]["read_mac_ver"], 0x05, 0x72, 1.5)
             if ver_fr:
                 ver_info = P.parse_mac_version(ver_fr)
                 if ver_info:

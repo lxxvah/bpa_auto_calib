@@ -9,8 +9,9 @@ MAX_BUF = 4096
 
 
 class DutService:
-    def __init__(self, baud=115200):
+    def __init__(self, baud=115200, exit_cmd_hex="EF02071096CCFE"):
         self.baud = baud
+        self.exit_cmd_hex = exit_cmd_hex
         self.ser = None
         self.port = ""
         self._rx_q = queue.Queue()
@@ -305,7 +306,7 @@ class DutService:
             self._notify_state()
             return False
         try:
-            self.write(bytes.fromhex("EF02071096CCFE"))
+            self.write(bytes.fromhex(self.exit_cmd_hex))
             time.sleep(0.1)
         except Exception:
             pass

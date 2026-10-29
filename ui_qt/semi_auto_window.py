@@ -9,17 +9,20 @@ from PySide6.QtCore import QTimer, Qt, Signal, QThread
 from PySide6.QtGui import QIntValidator, QDoubleValidator, QColor, QFont
 from device import protocol as P
 from report import report_manager
+import config_store
+from ui_qt.widgets import ShrinkLabel, device_identity_text
 
 
 class CalibWorker(QThread):
     sig_log = Signal(str, str)
     sig_finish = Signal(str, str, object, object)
 
-    def __init__(self, dut, target, tol):
+    def __init__(self, dut, target, tol, dut_cfg):
         super().__init__()
         self.dut = dut
         self.target = target
         self.tol = tol
+        self.cfg = dut_cfg
         self._is_aborted = False
 
     def stop(self):
@@ -31,7 +34,7 @@ class CalibWorker(QThread):
             if not self.dut.ser:
                 raise Exception("串口未连接")
 
-            self.dut.write(bytes.fromhex("EF020765572BFE"))
+            self.dut.write(bytes.fromhex(self.cfg["start_cmd"]))
             time.sleep(0.5)
 
             final_dut_reply = None
@@ -44,14 +47,16 @@ class CalibWorker(QThread):
                 self.sig_log.emit(f"  ⏳ 第 {attempt}/3 遍校准交互...", "#6E6E73")
 
                 data = P.mmhg_to_le_bytes(self.target)
-                pkt = P.pkt_pack(0x07, 0x66, data)
+                pkt = P.pkt_pack(int(self.cfg.get("calib_func", 7)),
+                                 int(self.cfg.get("calib_ctrl", 0x66)), data)
                 self.dut.write(pkt)
                 time.sleep(0.6)
 
                 self.dut.clear_rx()
-                self.dut.write(bytes.fromhex("EF020765572BFE"))
+                self.dut.write(bytes.fromhex(self.cfg["start_cmd"]))
 
-                fr = self.dut.wait_frame(0x07, 0x65, timeout=3.0)
+                fr = self.dut.wait_frame(int(self.cfg.get("read_func", 7)),
+                                         int(self.cfg.get("read_ctrl", 0x65)), timeout=3.0)
                 dut_reply = P.parse_read_pressure(fr)
 
                 if dut_reply is not None:
@@ -70,7 +75,7 @@ class CalibWorker(QThread):
                     time.sleep(0.3)
 
             self.sig_log.emit("正在停止传感器 (0x67)...", "#0071E3")
-            self.dut.write(bytes.fromhex("EF020767D6EAFE"))
+            self.dut.write(bytes.fromhex(self.cfg["stop_cmd"]))
 
             if final_dut_reply is None:
                 self.sig_finish.emit("ERR", "#FF3B30", None, None)
@@ -90,10 +95,12 @@ class CalibWorker(QThread):
 class SemiAutoWindow(QMainWindow):
     sig_connect_status = Signal(bool, str)
     sig_log = Signal(str, str)
+    sig_identity = Signal(object)
 
-    def __init__(self, dut_service, tol_mmhg=0.9):
+    def __init__(self, dut_service, tol_mmhg=0.9, dut_cfg=None):
         super().__init__()
         self.dut = dut_service
+        self.cfg = dut_cfg if dut_cfg is not None else config_store.load()["dut"]
         self.default_tol = tol_mmhg
         self.worker = None
 
@@ -103,6 +110,7 @@ class SemiAutoWindow(QMainWindow):
 
         self.sig_connect_status.connect(self._update_ui_state)
         self.sig_log.connect(self._log)
+        self.sig_identity.connect(self._apply_identity)
 
         # ========== 设备身份缓存 ==========
         self._dev_identity = {"mac": "未知", "dut_ver": "未知", "dut_extra": ""}
@@ -158,7 +166,11 @@ class SemiAutoWindow(QMainWindow):
         self.status_lbl = self._make_label("未连接", bold=True)
         self.status_lbl.setStyleSheet("font-size: 15px; font-weight: bold; color: #6E6E73; background: transparent; border: none;")
         top_lay.addWidget(self.status_lbl)
-        top_lay.addStretch()
+
+        # MAC / 版本一行显示，宽度不足时自动缩小字号
+        self.status_info = ShrinkLabel(device_identity_text(self._dev_identity),
+                                       size=12, min_size=8, color="#6E6E73")
+        top_lay.addWidget(self.status_info, 1)
 
         self.btn_enter = QPushButton("扫描并进入产测")
         self.btn_enter.setStyleSheet("font-size: 13px; padding: 8px 16px; background-color: #0071E3; color: white; border-radius: 6px; font-weight: bold; border: none;")
@@ -349,9 +361,16 @@ class SemiAutoWindow(QMainWindow):
             self.status_dot.setStyleSheet("color: #AEAEB2; font-size: 18px; background: transparent; border: none;")
             self.status_lbl.setText("未连接")
             self.status_lbl.setStyleSheet("font-size: 15px; font-weight: bold; color: #6E6E73; background: transparent; border: none;")
+            self._dev_identity = {"mac": "未知", "dut_ver": "未知", "dut_extra": ""}
+            self.status_info.setText(device_identity_text(self._dev_identity))
             self.btn_exit.setEnabled(False)
             self.btn_start.setEnabled(False)
             self.btn_finish.setEnabled(False)
+
+    def _apply_identity(self, ident):
+        """身份读取线程通过信号回到主线程，避免跨线程操作控件。"""
+        self._dev_identity.update(ident or {})
+        self.status_info.setText(device_identity_text(self._dev_identity))
 
     def _manual_enter(self):
         if self.dut.ser:
@@ -366,7 +385,7 @@ class SemiAutoWindow(QMainWindow):
         self.status_lbl.setStyleSheet("font-size: 15px; font-weight: bold; color: #FF9500; background: transparent; border: none;")
         self.status_dot.setStyleSheet("color: #FF9500; font-size: 18px; background: transparent; border: none;")
 
-        enter_cmd = bytes.fromhex("EF02070156C0FE")
+        enter_cmd = bytes.fromhex(self.cfg["enter_factory"])
 
         def on_success(port):
             self._scan_timer.stop()
@@ -394,12 +413,12 @@ class SemiAutoWindow(QMainWindow):
 
     def _read_dut_identity(self):
         try:
-            mac_fr = self.dut.send_cmd("EF020790976CFE", 0x07, 0x90, 1.5)
+            mac_fr = self.dut.send_cmd(self.cfg["read_mac"], 0x07, 0x90, 1.5)
             if mac_fr:
                 info = P.parse_mac(mac_fr)
                 if info:
                     self._dev_identity["mac"] = info.get("mac", "未知")
-            ver_fr = self.dut.send_cmd("EF0205721645FE", 0x05, 0x72, 1.5)
+            ver_fr = self.dut.send_cmd(self.cfg["read_mac_ver"], 0x05, 0x72, 1.5)
             if ver_fr:
                 info = P.parse_mac_version(ver_fr)
                 if info:
@@ -407,6 +426,7 @@ class SemiAutoWindow(QMainWindow):
                     self._dev_identity["dut_extra"] = info.get("extra_str", "")
         except Exception:
             pass
+        self.sig_identity.emit(dict(self._dev_identity))
 
     def _on_scan_timeout(self):
         if not self.dut.ser:
@@ -422,7 +442,7 @@ class SemiAutoWindow(QMainWindow):
         self._log("正在发送停止传感器指令 (0x67)...")
         try:
             if self.dut.ser:
-                self.dut.write(bytes.fromhex("EF020767D6EAFE"))
+                self.dut.write(bytes.fromhex(self.cfg["stop_cmd"]))
             time.sleep(0.2)
         except Exception:
             pass
@@ -457,6 +477,10 @@ class SemiAutoWindow(QMainWindow):
             }
             info = report_manager.save_semi_report(meta, self._multi_results)
             self._log(f"📄 半自动化校准报告已保存: {info['html']}", "#0071E3")
+            if info.get("pdf"):
+                self._log(f"📄 PDF 报告: {info['pdf']}", "#0071E3")
+            else:
+                self._log("⚠ PDF 未生成（缺少 reportlab 依赖），HTML/JSON 报告不受影响", "#FF9500")
             
             self._multi_results = []
             self.table_history.setRowCount(0)
@@ -507,7 +531,7 @@ class SemiAutoWindow(QMainWindow):
         except:
             current_tol = self.default_tol
 
-        self.worker = CalibWorker(self.dut, target_val, current_tol)
+        self.worker = CalibWorker(self.dut, target_val, current_tol, self.cfg)
         self.worker.sig_log.connect(self._log)
         self.worker.sig_finish.connect(self._on_ui_finish)
         self.worker.start()

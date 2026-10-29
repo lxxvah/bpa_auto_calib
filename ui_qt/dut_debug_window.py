@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
 from PySide6.QtCore import QTimer, Qt
 from device.dut_service import DutService
 from device import protocol as P
+from ui_qt.widgets import ShrinkLabel, device_identity_text
 
 
 class DutDebugWindow(QMainWindow):
@@ -16,6 +17,7 @@ class DutDebugWindow(QMainWindow):
         self._owns_dut = dut_service is None
         self.ui_q = queue.Queue()
         self._is_connected = False
+        self._identity = {"mac": "未知", "dut_ver": "未知", "dut_extra": ""}
 
         self.setWindowTitle("产测综合控制台")
         self.resize(880, 760)
@@ -72,7 +74,11 @@ class DutDebugWindow(QMainWindow):
         self.sub_lbl.setStyleSheet("font-size: 12px; color: #AEAEB2; background: transparent; border: none; margin-left: 5px;")
         conn_lay.addWidget(self.sub_lbl)
 
-        conn_lay.addStretch()
+        # MAC / 版本一行显示，宽度不足时自动缩小字号
+        self.info_lbl = ShrinkLabel(device_identity_text(self._identity),
+                                    size=12, min_size=8, color="#6E6E73")
+        self.info_lbl.setContentsMargins(12, 0, 12, 0)
+        conn_lay.addWidget(self.info_lbl, 1)
 
         self.btn_connect = QPushButton("扫描并进入产测")
         self.btn_connect.setStyleSheet("font-size: 13px; padding: 6px 16px; background-color: #0071E3; color: white; border-radius: 6px; font-weight: bold; border: none;")
@@ -364,6 +370,10 @@ class DutDebugWindow(QMainWindow):
         self.sub_lbl.setStyleSheet("font-size: 12px; color: #6E6E73; background: transparent; border: none; margin-left: 5px;")
         self.btn_exit.setEnabled(True)
 
+        # 连接后自动读取 MAC / 版本，填满顶栏身份信息区
+        QTimer.singleShot(300, lambda: self._send_quick("EF020790976CFE"))
+        QTimer.singleShot(900, lambda: self._send_quick("EF0205721645FE"))
+
     def _update_ui_disconnected(self):
         self._is_connected = False
         self.status_lbl.setText("未连接")
@@ -371,7 +381,12 @@ class DutDebugWindow(QMainWindow):
         self.status_dot.setStyleSheet("color: #AEAEB2; font-size: 20px; background: transparent; border: none;")
         self.sub_lbl.setText("请扫描设备")
         self.sub_lbl.setStyleSheet("font-size: 12px; color: #AEAEB2; background: transparent; border: none; margin-left: 5px;")
+        self._identity = {"mac": "未知", "dut_ver": "未知", "dut_extra": ""}
+        self._refresh_identity()
         self.btn_exit.setEnabled(False)
+
+    def _refresh_identity(self):
+        self.info_lbl.setText(device_identity_text(self._identity))
 
     def _section_label(self, text):
         lbl = QLabel(f"<b>{text}</b>")
@@ -502,11 +517,17 @@ class DutDebugWindow(QMainWindow):
                             mac_info = P.parse_mac(fr)
                             if mac_info:
                                 self._log(f"  └─ MAC = {mac_info.get('mac')}", "#FF9500")
+                                self._identity["mac"] = mac_info.get("mac", "未知")
+                                self._refresh_identity()
                         elif fr["ctrl"] == 0x72:
                             info = P.parse_mac_version(fr)
                             if info:
                                 self._log(f"  └─ MAC = {info.get('mac')}", "#FF9500")
                                 self._log(f"  └─ 版本 = {info.get('ver_num')} | 字符串 = {info.get('extra_str')}", "#FF9500")
+                                self._identity["mac"] = info.get("mac") or self._identity["mac"]
+                                self._identity["dut_ver"] = info.get("ver_num", "未知")
+                                self._identity["dut_extra"] = info.get("extra_str", "")
+                                self._refresh_identity()
                         elif fr["ctrl"] == 0x52:
                             coord = P.parse_touch_coord(fr)
                             if coord:
