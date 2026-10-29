@@ -1,0 +1,50 @@
+{
+  "dut": {
+    "baud": 115200,
+    "enter_factory": "EF02070156C0FE",
+    "exit_factory": "EF02071096CCFE",
+    "read_mac": "EF020790976CFE",
+    "read_mac_ver": "EF0205721645FE",
+    "start_cmd": "EF020765572BFE",
+    "stop_cmd": "EF020767D6EAFE",
+    "calib_func": 7,
+    "calib_ctrl": 102,
+    "read_func": 7,
+    "read_ctrl": 101
+  },
+  "points": [
+    {
+      "mmhg": 100,
+      "enabled": true,
+      "calib_cmd": "EF04076664002CEFFE"
+    },
+    {
+      "mmhg": 200,
+      "enabled": true,
+      "calib_cmd": "EF040766C80051EFFE"
+    },
+    {
+      "mmhg": 150,
+      "enabled": false,
+      "calib_cmd": "EF0407669600698FFE"
+    },
+    {
+      "mmhg": 250,
+      "enabled": false,
+      "calib_cmd": "EF040766FA00448FFE"
+    }
+  ],
+  "compare": {
+    "tol_mmhg": 0.9,
+    "retry": 2
+  },
+  "timing": {
+    "bpa_sample_secs": 5.0,
+    "bpa_spike_range": 2.0,
+    "bpa_offset_limit": 1.5,
+    "pressurize_max_hold": 100,
+    "dut_cmd_delay": 0.2,
+    "dut_read_timeout": 1.5,
+    "dut_loop_delay": 1.0
+  }
+}
