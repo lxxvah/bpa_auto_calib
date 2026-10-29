@@ -202,7 +202,8 @@ class MainWindow(QMainWindow):
             return
         
         tol = self.cfg["compare"]["tol_mmhg"]
-        self.semi_auto_win = SemiAutoWindow(self.dut_srv, tol, self.cfg["dut"])
+        self.semi_auto_win = SemiAutoWindow(self.dut_srv, tol, self.cfg["dut"],
+                                            identity=dict(self._dev_identity))
         
         # 绑定关闭恢复信号
         self.semi_auto_win.setAttribute(Qt.WA_DeleteOnClose)

@@ -97,12 +97,13 @@ class SemiAutoWindow(QMainWindow):
     sig_log = Signal(str, str)
     sig_identity = Signal(object)
 
-    def __init__(self, dut_service, tol_mmhg=0.9, dut_cfg=None):
+    def __init__(self, dut_service, tol_mmhg=0.9, dut_cfg=None, identity=None):
         super().__init__()
         self.dut = dut_service
         self.cfg = dut_cfg if dut_cfg is not None else config_store.load()["dut"]
         self.default_tol = tol_mmhg
         self.worker = None
+        self._identity_reading = False
 
         self._scan_timer = QTimer(self)
         self._scan_timer.setSingleShot(True)
@@ -114,6 +115,8 @@ class SemiAutoWindow(QMainWindow):
 
         # ========== 设备身份缓存 ==========
         self._dev_identity = {"mac": "未知", "dut_ver": "未知", "dut_extra": ""}
+        if identity:
+            self._dev_identity.update(identity)
 
         # ========== 校准状态机 ==========
         self._multi_results = []
@@ -134,6 +137,7 @@ class SemiAutoWindow(QMainWindow):
 
         self._setup_ui()
         self._update_ui_state(self.dut.ser is not None, self.dut.port)
+        self.status_info.setText(device_identity_text(self._dev_identity))
         self.dut.add_state_listener(self._on_dut_state)
 
     def _on_dut_state(self, connected: bool, port: str):
@@ -357,6 +361,13 @@ class SemiAutoWindow(QMainWindow):
             self.btn_exit.setEnabled(True)
             if not self._is_testing:
                 self.btn_start.setEnabled(True)
+            # 已连接但身份未知（例如由主窗口/调试台先连上）时，后台补读 MAC/版本
+            if (not self._identity_reading
+                    and self._dev_identity.get("mac") in (None, "", "未知")
+                    and self._dev_identity.get("dut_ver") in (None, "", "未知")):
+                self._identity_reading = True
+                self.status_info.setText("MAC: 读取中…    版本: 读取中…")
+                threading.Thread(target=self._read_dut_identity, daemon=True).start()
         else:
             self.status_dot.setStyleSheet("color: #AEAEB2; font-size: 18px; background: transparent; border: none;")
             self.status_lbl.setText("未连接")
@@ -391,7 +402,6 @@ class SemiAutoWindow(QMainWindow):
             self._scan_timer.stop()
             self.sig_connect_status.emit(True, port)
             self._log(f"成功进入产测，端口: {port}", "#34C759")
-            threading.Thread(target=self._read_dut_identity, daemon=True).start()
             
             # 初始化清空
             self._multi_results = []
@@ -426,6 +436,7 @@ class SemiAutoWindow(QMainWindow):
                     self._dev_identity["dut_extra"] = info.get("extra_str", "")
         except Exception:
             pass
+        self._identity_reading = False
         self.sig_identity.emit(dict(self._dev_identity))
 
     def _on_scan_timeout(self):
