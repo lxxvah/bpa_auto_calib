@@ -6,51 +6,26 @@ import traceback
 
 from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QTextEdit, QFrame, QLineEdit, QCheckBox,
-                               QPushButton, QMessageBox, QProgressBar)
+                               QPushButton, QMessageBox, QProgressBar,
+                               QTableWidget, QTableWidgetItem, QHeaderView,
+                               QAbstractItemView, QSizePolicy)
 from PySide6.QtCore import QTimer, Qt, QMetaObject, Slot, Signal
-from PySide6.QtGui import QIntValidator, QAction, QDoubleValidator
+from PySide6.QtGui import QIntValidator, QAction, QDoubleValidator, QColor, QFont
 
 import config_store
-from ui_qt.widgets import GlassCard, MacButton, ShrinkLabel, device_identity_text
+from ui_qt.widgets import (GlassCard, MacButton, ShrinkLabel,
+                           device_identity_text, PointRow)
 from device.bpa_service import BPAService
 from device.dut_service import DutService
+from device.port_blacklist import BLACKLIST
+from device.multi_dut import DutDetector
 from engine.calibrator import Calibrator
 from device import protocol as P
 from ui_qt.dut_debug_window import DutDebugWindow
 from ui_qt.about_dialog import AboutDialog
 from ui_qt.semi_auto_window import SemiAutoWindow
+from ui_qt.multi_window import MultiWindow
 from report import report_manager
-
-
-class PointRow(QWidget):
-    def __init__(self, mmhg, enabled, on_delete):
-        super().__init__()
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(4)
-        self.cb = QCheckBox(); self.cb.setChecked(enabled)
-        self.entry = QLineEdit(str(mmhg))
-        self.entry.setFixedWidth(55)
-        self.entry.setAlignment(Qt.AlignCenter)
-        self.entry.setValidator(QIntValidator(20, 300))
-        self.entry.setStyleSheet("QLineEdit { border: 1px solid #E5E5EA; border-radius: 6px; padding: 3px; background-color: #FFFFFF; font-weight: bold; color: #1D1D1F; }")
-        unit = QLabel("mmHg"); unit.setStyleSheet("color: #6E6E73; font-size: 11px;")
-        self.del_btn = QPushButton("×")
-        self.del_btn.setFixedSize(20, 20)
-        self.del_btn.setStyleSheet("QPushButton { background: transparent; color: #AEAEB2; font-weight: bold; border: none; font-size: 16px; } QPushButton:hover { color: #FF3B30; }")
-        self.del_btn.clicked.connect(lambda: on_delete(self))
-        lay.addWidget(self.cb); lay.addWidget(self.entry)
-        lay.addWidget(unit); lay.addWidget(self.del_btn)
-
-    def set_enabled_state(self, state):
-        self.cb.setEnabled(state)
-        self.entry.setEnabled(state)
-        self.del_btn.setEnabled(state)
-
-    def get_val(self):
-        try: return int(self.entry.text())
-        except Exception: return 0
-    def is_checked(self): return self.cb.isChecked()
 
 
 class MainWindow(QMainWindow):
@@ -68,14 +43,30 @@ class MainWindow(QMainWindow):
         self.ui_q = queue.Queue()
         self.abort_evt = threading.Event()
         self._is_worker_running = False
+        self._worker_thread = None
         self._cleanup_thread = None
 
         self.bpa_srv = BPAService(self.ui_q)
-        self.dut_srv = DutService(self.cfg["dut"]["baud"], self.cfg["dut"]["exit_factory"])
+        self.bpa_srv.configure_timing(self.cfg.get("timing", {}))
+        self.dut_srv = DutService(self.cfg["dut"]["baud"], self.cfg["dut"]["exit_factory"],
+                                  self.cfg["dut"]["enter_factory"],
+                                  self.cfg["dut"].get("read_mac", ""),
+                                  self.cfg["dut"].get("read_mac_ver", ""))
         self.dut_srv.ui_lost_cb = lambda: self.ui_q.put(("dut_lost",))
 
         self.debug_win = None
         self.semi_auto_win = None
+        self.multi_win = None
+        self._pending_multi = False
+
+        # ========== 多设备侦测：DUT >= 2 台时自动切换到多通道模式 ==========
+        self.detector = DutDetector(
+            self.cfg["dut"]["baud"], self.cfg["dut"]["enter_factory"],
+            on_event=lambda *a: self.ui_q.put(a),
+            get_owned_ports=self._owned_dut_ports,
+            exit_cmd_hex=self.cfg["dut"]["exit_factory"],
+            mac_cmd_hex=self.cfg["dut"].get("read_mac", ""),
+            ver_cmd_hex=self.cfg["dut"].get("read_mac_ver", ""))
 
         self.point_rows = []
 
@@ -83,6 +74,7 @@ class MainWindow(QMainWindow):
         self._report_meta = {}
         self._report_results = []
         self._report_verify = []
+        self._report_trace = []
         self._report_start_ts = None
         self._report_aborted = False
 
@@ -92,9 +84,19 @@ class MainWindow(QMainWindow):
             "dut_ver": "未知",
             "dut_extra": "",
         }
+        self._identity_reading = False
+        self._want_identity = False
+        self._identity_retry = 0
+        self._last_identity_ts = 0.0
+        self._exit_in_progress = False       # 手动退出产测进行中，期间禁止自动接管端口
+        self._auto_connect_block_until = 0.0  # 退出后短暂抑制自动连接，吞掉队列里的过期通知
+        self._multi_cooldown_until = 0.0      # 刚从多通道退回单通道后的冷却期，防"开了又关"抖动
+        # 身份兜底定时器：只要已连接但还没读到 MAC/版本，就周期性重试
+        self.identity_timer = QTimer(self)
+        self.identity_timer.timeout.connect(self._auto_identity_refresh)
 
         self.setWindowTitle("血压计压力传感器自动化校准")
-        self.resize(900, 850)
+        self.resize(900, 920)
 
         self.setStyleSheet("""
             QMainWindow { 
@@ -128,6 +130,88 @@ class MainWindow(QMainWindow):
             self.dut_dot.setStyleSheet("color: #34C759; font-size: 16px;")
             self.dut_lbl.setText(self.dut_srv.port)
             self.btn_exit_dut.setEnabled(True)
+            self._identity_retry = 0
+            self.identity_timer.start(2500)
+            QTimer.singleShot(600, self._auto_identity_refresh)
+
+        self.detector.start()
+
+    # ==================== 多通道模式切换 ====================
+    def _owned_dut_ports(self):
+        if self.dut_srv.ser is not None and self.dut_srv.port:
+            return {self.dut_srv.port}
+        return set()
+
+    def _enter_multi_mode(self):
+        """切换到多通道批量校准：释放单通道串口（设备保持产测态），快切多通道窗口。
+
+        ★ Windows 串口物理关闭通常在 ~200ms 内完成，这里给 250ms 保险。
+        同时暂停侦测器，避免它在物理释放期间抢先重新探测/接管端口。
+        """
+        if self.multi_win is not None:
+            if self.multi_win.isVisible():
+                self.multi_win.activateWindow()
+                return
+            self.multi_win = None
+        if self._is_worker_running:
+            # 单通道校准进行中：延后到流程结束再切换
+            self._pending_multi = True
+            self._log("检测到多台设备，将在当前校准结束后切换到多通道模式")
+            return
+        self.dut_scan_timeout.stop()
+        self._want_identity = False
+        try:
+            self.dut_srv.stop_watcher()
+        except Exception:
+            pass
+        try:
+            self.dut_srv.close()     # 仅关串口，设备保持产测状态
+        except Exception:
+            pass
+        self._apply_disconnected_ui()
+        # ★ 暂停侦测器：close() 后 250ms 内物理关闭未完成，侦测器若继续探测会
+        # 得到"被占用"并刷日志。等 MultiWindow 开起来后再 resume。
+        self.detector.pause()
+
+        def _open_multi_later():
+            try:
+                self.detector.resume()
+            except Exception:
+                pass
+            self.multi_win = MultiWindow(self.cfg, self.bpa_srv,
+                                         on_session_end=self._on_multi_session_end)
+            self.multi_win.setAttribute(Qt.WA_DeleteOnClose)
+            self.multi_win.begin_session()
+            self.multi_win.show()
+            self.showMinimized()
+
+        QTimer.singleShot(250, _open_multi_later)
+
+    def _on_multi_session_end(self, remaining_ports, ignored_ports):
+        """多通道窗口关闭：恢复侦测，按需自动重连仅剩的一台设备。"""
+        self.multi_win = None
+        # 多通道刚关闭：短时间内不再自动进入（防"闪窗"循环）
+        self._multi_cooldown_until = time.time() + 4.0
+        try:
+            self.detector.ignore_ports(ignored_ports)
+            self.detector.resume()
+        except Exception:
+            pass
+        if self.isMinimized():
+            self.showNormal()
+        self.activateWindow()
+        if len(remaining_ports) == 1:
+            port = remaining_ports[0]
+            self._log(f"已返回单通道模式，重连 {port} ...")
+
+            def _reconnect_later():
+                try:
+                    self.dut_srv.clear_released(port)
+                    self._connect_dut_only()
+                except Exception:
+                    pass
+
+            QTimer.singleShot(250, _reconnect_later)
 
     def _on_dut_state(self, connected: bool, port: str):
         self.ui_q.put(("dut_state", connected, port))
@@ -150,8 +234,11 @@ class MainWindow(QMainWindow):
         act_bpa.triggered.connect(self._connect_bpa_only)
         dev_menu.addAction(act_bpa)
         act_dut = QAction("重新扫描血压计", self)
-        act_dut.triggered.connect(self._connect_dut_only)
+        act_dut.triggered.connect(lambda: self._connect_dut_only())
         dev_menu.addAction(act_dut)
+        act_clear_bl = QAction("清除非产测端口记录（全量重扫）", self)
+        act_clear_bl.triggered.connect(lambda: self._connect_dut_only(force=True))
+        dev_menu.addAction(act_clear_bl)
         dev_menu.addSeparator()
         act_exit_factory = QAction("强制退出 DUT 产测", self)
         act_exit_factory.triggered.connect(self._manual_exit_factory)
@@ -165,6 +252,10 @@ class MainWindow(QMainWindow):
         act_semi_auto = QAction("半自动化校准 (手动控压)", self)
         act_semi_auto.triggered.connect(self._open_semi_auto)
         tool_menu.addAction(act_semi_auto)
+
+        act_multi = QAction("多产品批量校准", self)
+        act_multi.triggered.connect(self._enter_multi_mode)
+        tool_menu.addAction(act_multi)
 
         # ========== 报告菜单 ==========
         report_menu = menubar.addMenu("报告")
@@ -278,7 +369,7 @@ class MainWindow(QMainWindow):
         self.dut_lbl = QLabel("未识别"); self.dut_lbl.setStyleSheet("color: #6E6E73;")
         self.btn_connect_dut = MacButton("连接设备", "primary")
         self.btn_connect_dut.setFixedHeight(32)
-        self.btn_connect_dut.clicked.connect(self._connect_dut_only)
+        self.btn_connect_dut.clicked.connect(lambda: self._connect_dut_only())
         self.btn_exit_dut = MacButton("退出产测", "danger")
         self.btn_exit_dut.setFixedHeight(32)
         self.btn_exit_dut.setEnabled(False)
@@ -376,10 +467,39 @@ class MainWindow(QMainWindow):
         """)
         self.res_lay.addWidget(self.progress_bar)
 
-        self.res_rows_layout = QVBoxLayout()
-        self.res_rows_layout.setContentsMargins(0, 0, 0, 0)
-        self.res_rows_layout.setSpacing(10)
-        self.res_lay.addLayout(self.res_rows_layout)
+        # 结果区：表格形式，卡片高度随行数增长，第 4 行起封顶并内部滚动
+        self.res_table = QTableWidget(0, 6)
+        self.res_table.setHorizontalHeaderLabels(
+            ["#", "目标压力 (mmHg)", "BPA 实际 (mmHg)", "DUT 回读 (mmHg)", "|BPA-DUT|", "判定"])
+        self.res_table.verticalHeader().setVisible(False)
+        self.res_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.res_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.res_table.setFocusPolicy(Qt.NoFocus)
+        self.res_table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.res_table.setStyleSheet("""
+            QTableWidget {
+                background-color: #FAFAFA;
+                border: 1px solid #E5E5EA;
+                border-radius: 8px;
+                gridline-color: #E5E5EA;
+                font-family: 'Consolas', 'Microsoft YaHei';
+                font-size: 13px;
+            }
+            QHeaderView::section {
+                background-color: #F5F5F7;
+                border: none;
+                border-bottom: 1px solid #E5E5EA;
+                padding: 6px;
+                font-weight: bold;
+                color: #6E6E73;
+                font-family: 'Microsoft YaHei';
+            }
+            QTableWidget::item { padding: 4px; }
+        """)
+        for col in range(6):
+            self.res_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Stretch)
+        self._adjust_res_table_height()
+        self.res_lay.addWidget(self.res_table)
 
         self.res_rows = {}
         main_layout.addWidget(self.res_card)
@@ -398,7 +518,8 @@ class MainWindow(QMainWindow):
         log_lay.addLayout(log_header)
         self.log_txt = QTextEdit()
         self.log_txt.setReadOnly(True)
-        self.log_txt.setStyleSheet("background-color: #F8F9FB; border: 1px solid #F0F0F2; border-radius: 8px; padding: 10px; font-family: Consolas;")
+        self.log_txt.setMinimumHeight(200)
+        self.log_txt.setStyleSheet("background-color: #F8F9FB; border: 1px solid #F0F0F2; border-radius: 8px; padding: 10px; font-family: Consolas; QScrollBar:vertical { width: 0px; background: transparent; } QScrollBar:horizontal { height: 0px; background: transparent; }")
         log_lay.addWidget(self.log_txt)
         main_layout.addWidget(log_card, stretch=1)
 
@@ -418,12 +539,17 @@ class MainWindow(QMainWindow):
     def _unlock_ui(self):
         self._is_worker_running = False
         self.btn_stop.setEnabled(False)
+        self.btn_stop.setText("中止")
         self.input_tol.setEnabled(True)
         self.chk_verify.setEnabled(True)
         self.btn_add.setEnabled(len(self.point_rows) < 4)
         for row in self.point_rows:
             row.set_enabled_state(True)
         self._check_ready()
+        # 校准期间挂起的多设备切换，在流程安全结束后执行
+        if self._pending_multi:
+            self._pending_multi = False
+            self._enter_multi_mode()
 
     def _finalize_auto_report(self):
         try:
@@ -436,17 +562,19 @@ class MainWindow(QMainWindow):
                 results=self._report_results,
                 verify_results=self._report_verify,
                 abort_flag=self._report_aborted,
+                trace=self._report_trace,
             )
-            self._log(f"📄 自动化校准报告已保存: {info['html']}")
             if info.get("pdf"):
-                self._log(f"📄 PDF 报告: {info['pdf']}")
+                self._log(f"📄 自动化校准报告已保存: {info['pdf']}")
             else:
-                self._log("⚠ PDF 未生成（缺少 reportlab 依赖），HTML/JSON 报告不受影响")
+                self._log("⚠ PDF 报告未生成（缺少 reportlab 依赖）")
             self._report_start_ts = None
         except Exception as e:
             self._log(f"⚠ 生成自动化报告失败: {e}")
 
     def _apply_disconnected_ui(self):
+        self.identity_timer.stop()
+        self._identity_retry = 0
         self.dut_dot.setStyleSheet("color: #C7C7CC; font-size: 16px;")
         self.dut_lbl.setText("未识别")
         self._dev_identity["mac"] = "未知"
@@ -479,15 +607,13 @@ class MainWindow(QMainWindow):
         self.progress_bar.setStyleSheet("QProgressBar { border: none; border-radius: 4px; background-color: #E5E5EA; } QProgressBar::chunk { border-radius: 4px; background-color: #FF3B30; }")
 
     def _start_cal(self):
-        while self.res_rows_layout.count() > 0:
-            item = self.res_rows_layout.takeAt(0)
-            if item.widget():
-                item.widget().setParent(None)
-                item.widget().deleteLater()
+        self.res_table.setRowCount(0)
+        self._adjust_res_table_height()
         self.res_rows.clear()
 
         self._report_results = []
         self._report_verify = []
+        self._report_trace = []
         self._report_aborted = False
         self._report_start_ts = time.strftime("%Y-%m-%d %H:%M:%S")
         
@@ -533,6 +659,13 @@ class MainWindow(QMainWindow):
             return
 
         do_verify = self.chk_verify.isChecked()
+
+        # ★ 上一轮线程若仍在收尾（极少见），不允许并发启动，避免串口被两个线程抢
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._log("上一轮流程仍在收尾，请稍候再开始")
+            self._report_start_ts = None
+            return
+
         self._lock_ui()
         self.abort_evt.clear()
 
@@ -546,6 +679,7 @@ class MainWindow(QMainWindow):
 
                 cal.sig.progress_bar.connect(self.sig_update_progress)
 
+                self.bpa_srv.start_trace()   # 记录本次校准的压力波形
                 cal.run()
 
                 if do_verify and not self.abort_evt.is_set():
@@ -561,10 +695,17 @@ class MainWindow(QMainWindow):
                                 pass
                             time.sleep(self.cfg["timing"]["dut_cmd_delay"])
                         self.ui_q.put(("progress", "正在自动退出产测..."))
+                        exit_port = self.dut_srv.port
                         try:
                             self.dut_srv.exit_factory(close_port=True)
                         except Exception:
                             pass
+                        # 立即登记忽略，避免侦测器在 UI 处理断连消息前抢先重新握手占用端口
+                        if exit_port:
+                            try:
+                                self.detector.ignore_ports([exit_port])
+                            except Exception:
+                                pass
                     self.ui_q.put(("dut_disconnected",))
 
             except Exception as e:
@@ -572,14 +713,28 @@ class MainWindow(QMainWindow):
                 self.ui_q.put(("error", f"线程崩溃: {e}\n{err_trace}"))
                 try:
                     if self.dut_srv.ser:
+                        exit_port = self.dut_srv.port
                         self.dut_srv.exit_factory(close_port=True)
+                        if exit_port:
+                            self.detector.ignore_ports([exit_port])
                 except Exception:
                     pass
                 self.ui_q.put(("dut_disconnected",))
             finally:
+                self.ui_q.put(("trace", self.bpa_srv.stop_trace()))
                 self.ui_q.put(("unlock_ui",))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._worker_thread = threading.Thread(target=worker, daemon=True)
+        self._worker_thread.start()
+
+    def _wait_release(self, max_sec=None):
+        """主动泄压并确认回到 0 点（worker 线程调用）；到 0 点立即返回。"""
+        if max_sec is None:
+            max_sec = float(self.cfg["timing"].get("bpa_deflate_timeout_secs", 5.0))
+        try:
+            self.bpa_srv.ensure_zero(abort_evt=self.abort_evt, timeout=max_sec)
+        except Exception:
+            pass
 
     def _run_boundary_verification(self, total, start_current):
         """在 worker 线程执行；进度只通过 sig_update_progress 回到 UI，不直接读控件。"""
@@ -606,31 +761,48 @@ class MainWindow(QMainWindow):
                 all_pass = False
                 continue
 
-            time.sleep(0.3)
-            bpa_actual = self.bpa_srv.current_pressure
+            # ★ 验证点同样取稳压窗口均值：原来的 0.3s 单点采样会把充气余压/瞬态
+            #   当成真值，是 80/270 验证点超差的直接原因之一。
+            m = self.bpa_srv.average_pressure(
+                float(self.cfg["timing"].get("bpa_sample_secs", 5.0)),
+                abort_evt=self.abort_evt,
+                min_secs=float(self.cfg["timing"].get("bpa_stable_min_secs", 2.0)),
+                stable_range=float(self.cfg["timing"].get("bpa_stable_range", 0.15)),
+                stable_window=float(self.cfg["timing"].get("bpa_stable_window", 0.5)),
+            )
+            if not m or m.get("count", 0) <= 0:
+                self.ui_q.put(("progress", f"❌ 验证环节 {target} 稳压后采样失败，跳过对比"))
+                try: self.bpa_srv.stop_pressure(abort_evt=self.abort_evt)
+                except Exception: pass
+                all_pass = False
+                r = {"target": target, "bpa": None, "dut": None, "pass": False, "is_verify": True}
+                self.ui_q.put(("point", 1000 + target, 2, r))
+                current += 1
+                self.sig_update_progress.emit(current, total, f"验证 {target} 完成 (异常)")
+                continue
 
-            if bpa_actual < target - 10:
-                time.sleep(1.0)
-                bpa_actual = self.bpa_srv.current_pressure
-                if bpa_actual < target - 10:
-                    self.ui_q.put(("progress", f"❌ 验证环节 {target} BPA采样异常 (当前 {bpa_actual:.1f})，跳过对比"))
-                    try: self.bpa_srv.stop_pressure(abort_evt=self.abort_evt)
-                    except Exception: pass
-                    all_pass = False
-                    r = {"target": target, "bpa": bpa_actual, "dut": None, "pass": False, "is_verify": True}
-                    self.ui_q.put(("point", 1000 + target, 2, r))
-
-                    current += 1
-                    self.sig_update_progress.emit(current, total, f"验证 {target} 完成 (异常)")
-                    continue
+            bpa_actual = m["mean"]
+            limit = float(self.cfg["timing"].get("bpa_offset_limit", 1.5))
+            if abs(bpa_actual - target) > limit:
+                self.ui_q.put(("progress",
+                    f"❌ 验证环节 {target} 未稳压到位（均值 {bpa_actual:.1f}，偏离 "
+                    f"{abs(bpa_actual - target):.1f} > {limit}），跳过对比"))
+                try: self.bpa_srv.stop_pressure(abort_evt=self.abort_evt)
+                except Exception: pass
+                all_pass = False
+                r = {"target": target, "bpa": bpa_actual, "dut": None, "pass": False, "is_verify": True}
+                self.ui_q.put(("point", 1000 + target, 2, r))
+                current += 1
+                self.sig_update_progress.emit(current, total, f"验证 {target} 完成 (异常)")
+                continue
 
             dut_reply = None
             try:
-                self.dut_srv.clear_rx()
-                self.dut_srv.write(bytes.fromhex(self.cfg["dut"]["start_cmd"]))
-                time.sleep(0.3)
-                fr = self.dut_srv.wait_frame(0x07, 0x65, timeout=2.0, abort_evt=self.abort_evt)
-                dut_reply = P.parse_read_pressure(fr)
+                dut_reply, skipped = self.dut_srv.read_pressure(
+                    self.cfg["dut"]["start_cmd"], 0x07, 0x65,
+                    timeout=2.0, abort_evt=self.abort_evt, retries=1)
+                for val, data_hex in skipped:
+                    self.ui_q.put(("progress", f"  ⚠ 已丢弃无效帧: {data_hex}（解析={val}）"))
             except Exception as e:
                 self.ui_q.put(("progress", f"❌ 验证环节 {target} 通讯异常: {e}"))
             finally:
@@ -656,9 +828,8 @@ class MainWindow(QMainWindow):
             current += 1
             self.sig_update_progress.emit(current, total, f"验证 {target} 完成")
 
-            wait = self.bpa_srv.get_wait_stable_time()
-            if wait > 0:
-                time.sleep(wait)
+            # ★ 不再固定等 10s：泄压确认回到 0 点即进入下一个验证点
+            self._wait_release()
 
         if not self.abort_evt.is_set():
             final_verdict = "✅ 压力验证全部通过" if all_pass else "❌ 压力验证存在失败"
@@ -667,8 +838,12 @@ class MainWindow(QMainWindow):
         return all_pass
 
     def _stop_cal(self):
+        if not self._is_worker_running:
+            return
         self.abort_evt.set()
         self._report_aborted = True
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.setText("中止中…")
         self._log("正在中止，等待当前步骤安全退出...")
         # ★ UI 解锁只由 worker 的 unlock_ui 驱动，避免旧线程未收尾就能再次启动
         self.sig_abort_progress.emit()
@@ -684,7 +859,7 @@ class MainWindow(QMainWindow):
                         self.bpa_dot.setStyleSheet("color: #34C759; font-size: 16px;")
                         self.bpa_lbl.setText(text)
                         self.btn_connect_bpa.setEnabled(True)
-                        self._log("BPA700 连接成功，实时采样已开启")
+                        self._log("BPA700 连接成功")
                         self._check_ready()
                     elif ok == "connecting":
                         self.bpa_dot.setStyleSheet("color: #FF9500; font-size: 16px;")
@@ -698,28 +873,69 @@ class MainWindow(QMainWindow):
                     self.bpa_dot.setStyleSheet("color: #FF3B30; font-size: 16px;")
                     self.bpa_lbl.setText("已断开")
                     self._check_ready()
+                elif cmd == "multi_required":
+                    if time.time() >= self._multi_cooldown_until:
+                        self._enter_multi_mode()
+                    else:
+                        self._log("⏳ 多通道刚退出，稍后重新检测多台设备...")
+                elif cmd == "single":
+                    self._pending_multi = False
+                elif cmd == "dut_found":
+                    self._auto_connect_dut(msg[1])
                 elif cmd == "dut_state":
                     _, connected, port = msg
                     if connected:
                         self.dut_dot.setStyleSheet("color: #34C759; font-size: 16px;")
                         self.dut_lbl.setText(port)
                         self.btn_exit_dut.setEnabled(True)
+                        self._identity_retry = 0
+                        # 无论谁连上的（热插拔/其他界面），都启动身份兜底读取
+                        self.identity_timer.start(2500)
+                        if self._want_identity:
+                            self._want_identity = False
+                            self._log(f"设备已连接: {port}，正在读取 MAC/版本...")
+                            self._refresh_identity_async()
+                        else:
+                            QTimer.singleShot(600, self._auto_identity_refresh)
                     else:
+                        self.dut_scan_timeout.stop()
+                        self.identity_timer.stop()
+                        self._want_identity = False
+                        self._identity_retry = 0
+                        # ★ 主动退出产测（校准结束/手动按钮/半自动窗口等）：设备仍插着，
+                        # 端口加入侦测器忽略集，避免被判"发现设备"后重新握手、重新占用串口
+                        exited = self.dut_srv.last_exited_port
+                        if exited:
+                            try:
+                                self.detector.ignore_ports([exited])
+                            except Exception:
+                                pass
+                            self._auto_connect_block_until = time.time() + 3.0
+                        self._exit_in_progress = False
                         self._apply_disconnected_ui()
                 elif cmd == "dut_ok":
                     _, port, ident, logs = msg
                     if self.dut_scan_timeout.isActive():
                         self.dut_scan_timeout.stop()
-                    self._log(f"DUT 连接成功: {port}")
+                    self._log(f"DUT 就绪: {port}")
                     for line in logs:
                         self._log(line)
+                    changed = self._dev_identity != ident
                     self._dev_identity.update(ident)
                     self.dut_info.setText(device_identity_text(self._dev_identity))
                     self._check_ready()
+                    if self._dev_identity.get("mac", "未知") != "未知":
+                        # 已拿到身份，停止兜底重试
+                        self.identity_timer.stop()
+                    elif changed:
+                        QTimer.singleShot(2000, self._auto_identity_refresh)
                 elif cmd in ("dut_disconnected", "dut_lost"):
+                    self._exit_in_progress = False
                     self._apply_disconnected_ui()
                     if cmd == "dut_lost":
                         self._log("⚠ DUT 已断开，请检查连接")
+                elif cmd == "trace":
+                    self._report_trace = msg[1]
                 elif cmd == "unlock_ui":
                     self._unlock_ui()
                     self._finalize_auto_report()
@@ -751,74 +967,58 @@ class MainWindow(QMainWindow):
         except queue.Empty:
             pass
 
+    def _adjust_res_table_height(self):
+        """结果表高度随行数增长，最多显示 4 行，超出后内部滚动。"""
+        header_h = self.res_table.horizontalHeader().height()
+        rows = self.res_table.rowCount()
+        if rows == 0:
+            self.res_table.setFixedHeight(header_h + 34)
+        else:
+            visible = min(rows, 4)
+            self.res_table.setFixedHeight(header_h + visible * 34 + 4)
+        if rows > 4:
+            self.res_table.scrollToBottom()
+
     def _update_result(self, idx, r):
         if idx not in self.res_rows:
-            container = QFrame()
-            container.setStyleSheet("QFrame { border: none; border-radius: 8px; }")
-            lay = QHBoxLayout(container)
-            lay.setContentsMargins(15, 8, 15, 8)
+            row_idx = self.res_table.rowCount()
+            self.res_table.insertRow(row_idx)
+            self.res_rows[idx] = row_idx
+        row_idx = self.res_rows[idx]
 
-            is_verify = r.get("is_verify", False)
-            if is_verify:
-                display_name = f"【验证】{r['target']} mmHg"
-            else:
-                display_name = f"第 {idx} 个压力点 ({r['target']} mmHg)"
+        is_verify = r.get("is_verify", False)
+        name = f"验证 {r['target']}" if is_verify else str(idx)
 
-            lbl_name = QLabel(display_name)
-            lbl_name.setFixedWidth(200)
-            lbl_name.setStyleSheet("color: #1D1D1F; font-weight: bold; border: none; background: transparent;")
+        bpa_v, dut_v = r.get("bpa"), r.get("dut")
+        bpa_s = f"{bpa_v:.2f}" if bpa_v is not None else "--"
+        dut_s = f"{dut_v:.2f}" if dut_v is not None else "--"
 
-            lbl_bpa = QLabel("BPA: -")
-            lbl_bpa.setFixedWidth(120)
-            lbl_bpa.setStyleSheet("border: none; background: transparent; color: #333333;")
+        diff_v = r.get("d2")
+        if diff_v is None and bpa_v is not None and dut_v is not None:
+            diff_v = abs(bpa_v - dut_v)
+        diff_s = f"{diff_v:.2f}" if diff_v is not None else "--"
 
-            lbl_dut = QLabel("DUT: -")
-            lbl_dut.setFixedWidth(120)
-            lbl_dut.setStyleSheet("border: none; background: transparent; color: #333333;")
+        verdict = "PASS" if r.get("pass") else "FAIL"
+        color = QColor("#34C759") if r.get("pass") else QColor("#FF3B30")
 
-            lbl_res = QLabel("-")
-            lbl_res.setFixedWidth(60)
-            lbl_res.setAlignment(Qt.AlignCenter)
+        def _mk(text, bold=False, fg=None):
+            item = QTableWidgetItem(text)
+            item.setTextAlignment(Qt.AlignCenter)
+            if bold:
+                f = QFont(); f.setBold(True)
+                item.setFont(f)
+            if fg is not None:
+                item.setForeground(fg)
+            return item
 
-            lay.addWidget(lbl_name); lay.addWidget(lbl_bpa); lay.addWidget(lbl_dut)
-            lay.addStretch(); lay.addWidget(lbl_res)
+        self.res_table.setItem(row_idx, 0, _mk(name))
+        self.res_table.setItem(row_idx, 1, _mk(str(r.get("target", "--"))))
+        self.res_table.setItem(row_idx, 2, _mk(bpa_s))
+        self.res_table.setItem(row_idx, 3, _mk(dut_s))
+        self.res_table.setItem(row_idx, 4, _mk(diff_s))
+        self.res_table.setItem(row_idx, 5, _mk(verdict, bold=True, fg=color))
 
-            self.res_rows_layout.addWidget(container)
-            self.res_rows[idx] = {"container": container, "bpa": lbl_bpa, "dut": lbl_dut, "res": lbl_res}
-
-        w = self.res_rows[idx]
-        bpa_str = f"{r['bpa']:.1f}" if r['bpa'] is not None else "ERR"
-        dut_str = f"{r['dut']:.1f}" if r['dut'] is not None else "ERR"
-        w["bpa"].setText(f"BPA: {bpa_str}")
-        w["dut"].setText(f"DUT: {dut_str}")
-
-        if r["pass"]:
-            w["container"].setStyleSheet("QFrame { background-color: #F0FDF4; border-radius: 8px; border: none; }")
-            w["res"].setText("PASS")
-            w["res"].setStyleSheet("""
-                QLabel {
-                    color: #166534; 
-                    font-weight: bold; 
-                    background-color: #DCFCE7; 
-                    border: 2px solid #DCFCE7; 
-                    border-radius: 6px; 
-                    padding: 1px 6px;
-                }
-            """)
-        else:
-            w["container"].setStyleSheet("QFrame { background-color: #FEF2F2; border-radius: 8px; border: none; }")
-            w["res"].setText("FAIL")
-            w["res"].setStyleSheet("""
-                QLabel {
-                    color: #991B1B; 
-                    font-weight: bold; 
-                    background-color: #FEE2E2; 
-                    border: 2px solid #FEE2E2; 
-                    border-radius: 6px; 
-                    padding: 1px 6px;
-                }
-            """)
-        w["container"].update()
+        self._adjust_res_table_height()
 
     def _connect_bpa_only(self):
         self.btn_connect_bpa.setEnabled(False)
@@ -832,14 +1032,66 @@ class MainWindow(QMainWindow):
         self.bpa_srv._init_done = False
         self.bpa_srv.connect()
 
-    def _connect_dut_only(self):
+    def _auto_connect_dut(self, port):
+        """侦测到单台 DUT 时自动接管串口并读取 MAC/版本，无需手动点“连接设备”。"""
+        if self._is_worker_running or self.multi_win is not None:
+            return
+        # 手动退出产测期间/刚退出时，队列里可能还残留旧的“发现设备”通知，
+        # 此时绝不能再接管端口，否则退出后串口又会被重新占用
+        if self._exit_in_progress or time.time() < self._auto_connect_block_until:
+            return
+        # 刚退出产测的端口在短时间窗内禁止自动重开（防队列里残留的“发现设备”通知）
+        try:
+            if self.dut_srv.is_released(port):
+                return
+        except Exception:
+            pass
+        if self.dut_srv.ser is not None:
+            return
+        if self.dut_srv.is_watching:
+            # 其他界面正在扫描，等其状态事件即可
+            self._want_identity = True
+            return
+        if not port:
+            return
+        self.dut_dot.setStyleSheet("color: #FF9500; font-size: 16px;")
+        self.dut_lbl.setText("正在连接...")
+        self._want_identity = True
+        try:
+            ok = self.dut_srv.attach(port)
+        except Exception as e:
+            ok = False
+            self._log(f"自动连接异常: {e}")
+        if ok:
+            self._log(f"自动连接 DUT: {port}，正在读取 MAC/版本...")
+        else:
+            self._want_identity = False
+            self.dut_lbl.setText("未识别")
+            self._log(f"自动连接 {port} 失败，可手动点“连接设备”")
+
+    def _connect_dut_only(self, force=False):
         if self.dut_srv.ser:
-            self._log(f"已连接 {self.dut_srv.port}，无需重复扫描")
+            self._log(f"已连接 {self.dut_srv.port}，正在刷新 MAC/版本...")
+            self._refresh_identity_async()
+            return
+        if force:
+            try:
+                BLACKLIST.clear()
+                self.detector.reset_scan_state()   # 让侦测器立即重试全部端口（含冷却中的）
+                self._log("已清空端口黑名单，本次全量扫描")
+            except Exception:
+                pass
+        if self.dut_srv.is_watching:
+            self._want_identity = True
+            self._log("扫描已由其他界面启动，连接成功后本界面会同步 MAC/版本")
             return
 
-        if self.dut_srv.is_watching:
-            self._log("扫描已由其他界面启动，成功后本界面会自动同步连接状态")
-            return
+        try:
+            skipped = sorted(BLACKLIST.blocked_ports())
+            if skipped:
+                self._log(f"⏭ 已确认非产测端口，本次扫描自动跳过: {skipped}")
+        except Exception:
+            pass
 
         self._log("正在扫描并进入产测...")
         self.dut_dot.setStyleSheet("color: #FF9500; font-size: 16px;")
@@ -863,37 +1115,50 @@ class MainWindow(QMainWindow):
         self.dut_scan_timeout.start(20000)
 
     def _read_dut_identity(self):
-        """读取 MAC / 固件版本，必须在扫描线程中调用（串口阻塞操作）。"""
-        ident = {"mac": "未知", "dut_ver": "未知", "dut_extra": ""}
-        logs = []
-        try:
-            # 读 MAC (0x90)
-            mac_fr = self.dut_srv.send_cmd(self.cfg["dut"]["read_mac"], 0x07, 0x90, 1.5)
-            if mac_fr:
-                mac_info = P.parse_mac(mac_fr)
-                if mac_info:
-                    ident["mac"] = mac_info.get("mac", "未知")
-                    logs.append(f"DUT MAC 识别成功: {ident['mac']}")
-                else:
-                    logs.append("⚠ 0x90 回帧解析失败，MAC 记为未知")
-            else:
-                logs.append("⚠ 0x90 无回帧，MAC 记为未知")
-
-            # 读版本 (0x72)
-            ver_fr = self.dut_srv.send_cmd(self.cfg["dut"]["read_mac_ver"], 0x05, 0x72, 1.5)
-            if ver_fr:
-                ver_info = P.parse_mac_version(ver_fr)
-                if ver_info:
-                    ident["dut_ver"] = ver_info.get("ver_num", "未知")
-                    ident["dut_extra"] = ver_info.get("extra_str", "")
-                    logs.append(f"DUT 版本: {ident['dut_ver']} | 扩展: {ident['dut_extra']}")
-                else:
-                    logs.append("⚠ 0x72 回帧解析失败，版本记为未知")
-            else:
-                logs.append("⚠ 0x72 无回帧（DUT 可能不支持读版本），版本记为未知")
-        except Exception as e:
-            logs.append(f"⚠ 读取 DUT 身份异常: {e}")
+        """读取 MAC / 固件版本，必须在后台线程中调用（串口阻塞操作）。"""
+        d = self.cfg["dut"]
+        ident, logs = self.dut_srv.read_identity(
+            d["read_mac"], 0x07, 0x90,
+            d["read_mac_ver"], 0x05, 0x72, 1.5)
+        self._last_identity_ts = time.time()
         return ident, logs
+
+    def _refresh_identity_async(self):
+        """已连接状态下点“连接/刷新身份”：后台读一次 MAC/版本。"""
+        if self._identity_reading:
+            return
+        self._identity_reading = True
+
+        def task():
+            try:
+                ident, logs = self._read_dut_identity()
+                self.ui_q.put(("dut_ok", self.dut_srv.port or "", ident, logs))
+            except Exception as e:
+                self.ui_q.put(("log", f"读取身份异常: {e}"))
+            finally:
+                self._identity_reading = False
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _auto_identity_refresh(self):
+        """身份兜底：已连接但还没拿到 MAC/版本时周期性重试，任何连接路径都适用。"""
+        if self._dev_identity.get("mac", "未知") != "未知":
+            self.identity_timer.stop()
+            return
+        if self._identity_reading or self._is_worker_running:
+            return
+        if self.dut_srv.ser is None:
+            return
+        # 与扫描线程/手动刷新刚发起的读取错开，避免同一帧被抢
+        if time.time() - self._last_identity_ts < 2.0:
+            return
+        if self._identity_retry >= 5:
+            self.identity_timer.stop()
+            self._log("⚠ 多次自动读取 MAC/版本失败，可点“连接设备”重试")
+            return
+        self._identity_retry += 1
+        self._log(f"设备已连接，正在读取 MAC/版本…（第 {self._identity_retry} 次）")
+        self._refresh_identity_async()
 
     def _on_dut_scan_timeout(self):
         if self.dut_srv.ser:
@@ -903,20 +1168,38 @@ class MainWindow(QMainWindow):
         self.dut_dot.setStyleSheet("color: #FF3B30; font-size: 16px;")
         self.dut_lbl.setText("扫描未完成")
         self._log("扫描未完成（20 秒），可再次点击扫描重试")
+        try:
+            skipped = sorted(BLACKLIST.blocked_ports())
+            if skipped:
+                self._log(f"已跳过非产测端口 {skipped}；若插好的血压计仍找不到，"
+                          f"请用菜单「设备 → 清除非产测端口记录（全量重扫）」")
+        except Exception:
+            pass
 
     def _manual_exit_factory(self):
         self.abort_evt.set()
-        # ★ 校准线程还在跑时，解锁交给它的 unlock_ui，避免并发启动
-        if not self._is_worker_running:
-            self._unlock_ui()
-            self._apply_disconnected_ui()
+        self.dut_scan_timeout.stop()
+        self._want_identity = False
+        self._exit_in_progress = True
+        self._auto_connect_block_until = time.time() + 3.0
+        # ★ 手动退出产测后该端口保持插入，加入忽略集避免被侦测器立刻又自动连上
+        port = self.dut_srv.port
+        if port:
+            try:
+                self.detector.ignore_ports([port])
+            except Exception:
+                pass
+        # ★ exit_factory 已改为“发退出帧 + 后台关端口”的非阻塞实现，
+        #   这里立即恢复按钮，不再等校准线程收尾（旧线程未结束由 _start_cal 拦截）
+        self._unlock_ui()
+        self._apply_disconnected_ui()
         self.sig_abort_progress.emit()
         self._log("正在退出产测（全局）...")
 
         def cleanup():
             try:
-                if self.dut_srv.ser:
-                    self.dut_srv.exit_factory(close_port=True)
+                # 无论当前是否已连上串口，都停扫描 + 退出产测 + 关端口
+                self.dut_srv.exit_factory(close_port=True)
             except Exception as e:
                 self.ui_q.put(("log", f"退出产测异常: {e}"))
             finally:
@@ -937,10 +1220,14 @@ class MainWindow(QMainWindow):
             )
 
     def _check_ready(self):
+        """统一维护“连接设备/开始校准/退出产测”的可用状态。"""
         if self._is_worker_running:
             self.btn_start.setEnabled(False)
+            self.btn_connect_dut.setEnabled(False)
             return
+        self.btn_connect_dut.setEnabled(True)
         self.btn_start.setEnabled(self.bpa_srv.is_connected and self.dut_srv.ser is not None)
+        self.btn_exit_dut.setEnabled(self.dut_srv.ser is not None or self.dut_srv.is_watching)
 
     def _add_point_row(self, mmhg, enabled):
         if len(self.point_rows) >= 4:
@@ -968,6 +1255,11 @@ class MainWindow(QMainWindow):
         self.timer.stop()
         self.press_timer.stop()
         self.dut_scan_timeout.stop()
+        try: self.detector.stop()
+        except Exception: pass
+        if self.multi_win:
+            try: self.multi_win.close()
+            except Exception: pass
         if self.debug_win:
             try: self.debug_win.close()
             except Exception: pass

@@ -30,11 +30,26 @@ class Calibrator:
         self.spike_range = float(self.cfg["timing"].get("bpa_spike_range", 2.0))
         self.offset_limit = float(self.cfg["timing"].get("bpa_offset_limit", 1.5))
         self.loop_delay = self.cfg["timing"].get("dut_loop_delay", 1.0)
+        # ★ 稳压采样自适应提前结束参数（采满 min 秒后，最近 window 秒极差达标即结束）
+        self.stable_min = float(self.cfg["timing"].get("bpa_stable_min_secs", 2.0))
+        self.stable_range = float(self.cfg["timing"].get("bpa_stable_range", 0.15))
+        self.stable_window = float(self.cfg["timing"].get("bpa_stable_window", 0.5))
         self.max_attempts = int(self.cfg.get("compare", {}).get("retry", 2)) + 1
+        # ★ 泄压回 0 点：自适应等待，回到 0 点立即继续，不再固定等/粗判 5 mmHg
+        self.zero_limit = float(self.cfg["timing"].get("bpa_zero_mmhg", 1.0))
+        self.deflate_timeout = float(self.cfg["timing"].get("bpa_deflate_timeout_secs", 5.0))
+        try:
+            self.bpa.configure_timing(self.cfg.get("timing", {}))
+        except Exception:
+            pass
         self.calib_func = int(self.cfg["dut"].get("calib_func", 7))
         self.calib_ctrl = int(self.cfg["dut"].get("calib_ctrl", 102))
         self.read_func = int(self.cfg["dut"].get("read_func", 7))
         self.read_ctrl = int(self.cfg["dut"].get("read_ctrl", 0x65))
+        # ★ 校准前预检：DUT 读数与目标差超过该值则不写校准，避免错误零点
+        self.precheck_tol = float(self.cfg["dut"].get("dut_precheck_tol", 5.0))
+        # ★ 0x66 下发后到复读之间的等待
+        self.calib_delay = float(self.cfg["dut"].get("dut_calib_delay", 0.4))
 
     def _u(self, *msg):
         self.ui_q.put(msg)
@@ -47,12 +62,36 @@ class Calibrator:
             time.sleep(min(step, sec - (time.time() - t0)))
         return True
 
+    def _wait_depressurized(self, max_sec=None):
+        """主动泄压并确认回到 0 点；已到 0 点立即返回，超时也不阻塞流程。"""
+        if self.abort.is_set():
+            return False
+        if max_sec is None:
+            max_sec = self.deflate_timeout
+        try:
+            if self.bpa.current_pressure <= self.zero_limit:
+                return True
+            ok, p = self.bpa.ensure_zero(abort_evt=self.abort, timeout=max_sec)
+        except Exception:
+            return True
+        if ok:
+            self._u("progress", f"⤵ 泄气完成，已回到 0 点（{p:.1f} mmHg）")
+            return True
+        self._u("progress", f"⚠ 泄气 {max_sec:.0f}s 后仍有残压 {p:.1f} mmHg")
+        return not self.abort.is_set()
+
     def _stop_bpa(self):
         try:
             self.bpa.stop_pressure(abort_evt=self.abort)
         except Exception:
             try: self.bpa.stop_pressure()
             except Exception: pass
+
+    def _stop_dut_sensor(self, stop_cmd):
+        try:
+            self.dut.write(bytes.fromhex(stop_cmd))
+        except Exception:
+            pass
 
     def _fail_point(self, target):
         return {"target": target, "bpa": None, "dut": None, "d2": None, "pass": False}
@@ -73,7 +112,10 @@ class Calibrator:
                 self._stop_bpa()
                 return None
 
-            m = self.bpa.average_pressure(self.sample_secs, abort_evt=self.abort)
+            m = self.bpa.average_pressure(self.sample_secs, abort_evt=self.abort,
+                                          min_secs=self.stable_min,
+                                          stable_range=self.stable_range,
+                                          stable_window=self.stable_window)
             if self.abort.is_set():
                 return None
             if not m or m.get("count", 0) <= 0:
@@ -101,7 +143,8 @@ class Calibrator:
 
             self._u("progress",
                     f"✅ 稳压达标！均值 {m['mean']:.2f} mmHg"
-                    f"（极差 {m['range']:.2f}，样本 {m['count']}），开始校准收敛...")
+                    f"（极差 {m['range']:.2f}，样本 {m['count']}，采样 {m.get('secs', 0):.1f}s），"
+                    f"开始校准收敛...")
             return m["mean"]
 
         self._u("progress", f"❌ {target} 稳压/采样多次失败，放弃该点")
@@ -136,25 +179,52 @@ class Calibrator:
             calib_cmd_bytes = packed
 
         try:
+            start_cmd = self.cfg["dut"]["start_cmd"]
+            stop_cmd = self.cfg["dut"]["stop_cmd"]
             for attempt in range(1, self.max_attempts + 1):
                 if self.abort.is_set():
                     break
 
                 self._u("progress", f"  ⏳ 第 {attempt}/{self.max_attempts} 遍校准交互...")
-                self.dut.clear_rx()
-                self.dut.write(bytes.fromhex(self.cfg["dut"]["start_cmd"]))
-                if not self._sleep(self.cmd_delay):
-                    break
 
+                # ① 校准前：启动传感器并读当前压力，确认 DUT 真的处在目标压力
+                pre, skipped = self.dut.read_pressure(
+                    start_cmd, self.read_func, self.read_ctrl,
+                    timeout=self.read_timeout, abort_evt=self.abort, retries=1)
+                for val, data_hex in skipped:
+                    self._u("progress", f"  ⚠ 已丢弃无效帧: {data_hex}（解析={val}）")
+
+                if pre is None:
+                    self._u("progress", "  ❌ 校准前读取失败：未收到有效压力帧")
+                    self._stop_dut_sensor(stop_cmd)
+                    if attempt < self.max_attempts and not self._sleep(self.loop_delay):
+                        break
+                    continue
+
+                self._u("progress", f"  校准前 DUT 读数: {pre:.1f} mmHg")
+                pre_offset = abs(pre - target)
+                if pre_offset > self.precheck_tol:
+                    self._u("progress",
+                            f"  ❌ 校准前读数与目标相差 {pre_offset:.1f} > "
+                            f"{self.precheck_tol:.1f} mmHg，跳过本次校准"
+                            f"（请确认已加压到 {target} mmHg）")
+                    self._stop_dut_sensor(stop_cmd)
+                    if attempt < self.max_attempts and not self._sleep(self.loop_delay):
+                        break
+                    continue
+
+                # ② 下发校准
+                self.dut.clear_rx()
                 self.dut.write(calib_cmd_bytes)
-                if not self._sleep(self.cmd_delay):
+                if not self._sleep(self.calib_delay):
                     break
 
-                self.dut.clear_rx()
-                self.dut.write(bytes.fromhex(self.cfg["dut"]["start_cmd"]))
-
-                fr = self.dut.wait_frame(self.read_func, self.read_ctrl, self.read_timeout, abort_evt=self.abort)
-                dut_reply = P.parse_read_pressure(fr)
+                # ③ 校准后复读，只接受有效帧
+                dut_reply, skipped2 = self.dut.read_pressure(
+                    start_cmd, self.read_func, self.read_ctrl,
+                    timeout=self.read_timeout, abort_evt=self.abort, retries=1)
+                for val, data_hex in skipped2:
+                    self._u("progress", f"  ⚠ 已丢弃无效帧: {data_hex}（解析={val}）")
 
                 if dut_reply is not None:
                     final_dut_reply = dut_reply
@@ -167,7 +237,7 @@ class Calibrator:
                     else:
                         self._u("progress", f"  └─ 第 {attempt} 遍回读: {dut_reply:.1f} mmHg (✗ 超差，继续下一遍...)")
                 else:
-                    self._u("progress", f"  └─ 第 {attempt} 遍回读超时")
+                    self._u("progress", f"  └─ 第 {attempt} 遍回读失败：未收到有效压力帧")
 
                 if attempt < self.max_attempts:
                     if not self._sleep(self.loop_delay):
@@ -213,6 +283,18 @@ class Calibrator:
 
             self._u("progress", f"开始执行, 找到 {len(points)} 个启用档位 (已排序: {[p['mmhg'] for p in points]})")
 
+            # ★ 自动校准前先让 BPA 归零：不为 0 时循环「打开一次使能 + 判断一次压力」
+            if not self.abort.is_set():
+                try:
+                    ok_zero, p_zero = self.bpa.zero_before_calibration(abort_evt=self.abort)
+                except Exception as e:
+                    ok_zero, p_zero = False, self.bpa.current_pressure
+                    self._u("progress", f"❌ BPA 归零流程异常: {e}")
+                if not ok_zero:
+                    self._u("progress",
+                            f"❌ BPA 未能归零（{p_zero:.1f} mmHg），已中止本次自动校准")
+                    return
+
             for i, p in enumerate(points, 1):
                 if self.abort.is_set():
                     break
@@ -230,11 +312,11 @@ class Calibrator:
                 # 校准完成，进度推一步
                 self.sig.progress_bar.emit(i, total_steps, f"档位 {p['mmhg']} 校准完成")
                 
-                wait = self.bpa.get_wait_stable_time()
-                if wait > 0:
-                    self._u("progress", f"准备进入下一档位，等待 {wait}s...")
-                    if not self._sleep(wait):
+                # ★ 不再固定等待 10s：确认泄气回到 0 点就立刻进入下一档位
+                if i < len(points):
+                    if not self._wait_depressurized():
                         break
+                    self._u("progress", f"⤵ 进入下一档位 {points[i]['mmhg']} mmHg")
 
             self._u("progress", "🏁 所有压力档位校准完毕。")
 

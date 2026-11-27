@@ -25,11 +25,12 @@ def safe_rmtree(folder):
             print(f"❌ 删除 {folder} 时发生未知错误: {e}")
             sys.exit(1)
 
-def clean_build_folders():
+def clean_build_folders(keep_single=False):
     print("🧹 清理历史构建残留...")
     safe_rmtree("build")
     safe_rmtree("dist")
-    safe_rmtree("dist_single")
+    if not keep_single:
+        safe_rmtree("dist_single")
     if os.path.exists(f"{APP_NAME}.spec"):
         try: os.remove(f"{APP_NAME}.spec")
         except Exception: pass
@@ -88,7 +89,7 @@ if __name__ == "__main__":
         shutil.copy(single_exe_path, os.path.join("dist_single", f"{APP_NAME}_SingleFile.exe"))
 
     # 2. 构建多文件版
-    clean_build_folders()
+    clean_build_folders(keep_single=True)
     run_pyinstaller(is_onefile=False)
 
     # 3. 生成安装包

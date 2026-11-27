@@ -24,6 +24,9 @@ class CalibWorker(QThread):
         self.tol = tol
         self.cfg = dut_cfg
         self._is_aborted = False
+        # 预检容差与 0x66 后复读延时（与自动校准保持一致）
+        self.precheck_tol = float(self.cfg.get("dut_precheck_tol", 5.0))
+        self.calib_delay = float(self.cfg.get("dut_calib_delay", 0.4))
 
     def stop(self):
         self._is_aborted = True
@@ -34,8 +37,9 @@ class CalibWorker(QThread):
             if not self.dut.ser:
                 raise Exception("串口未连接")
 
-            self.dut.write(bytes.fromhex(self.cfg["start_cmd"]))
-            time.sleep(0.5)
+            start_cmd = self.cfg["start_cmd"]
+            read_func = int(self.cfg.get("read_func", 7))
+            read_ctrl = int(self.cfg.get("read_ctrl", 0x65))
 
             final_dut_reply = None
             passed = False
@@ -46,18 +50,46 @@ class CalibWorker(QThread):
 
                 self.sig_log.emit(f"  ⏳ 第 {attempt}/3 遍校准交互...", "#6E6E73")
 
-                data = P.mmhg_to_le_bytes(self.target)
+                # ① 校准前：读取当前压力，确认 DUT 真的处在目标压力
+                pre, skipped = self.dut.read_pressure(
+                    start_cmd, read_func, read_ctrl, timeout=2.0, retries=1)
+                for val, data_hex in skipped:
+                    self.sig_log.emit(f"  ⚠ 已丢弃无效帧: {data_hex}（解析={val}）", "#6E6E73")
+
+                if pre is None:
+                    self.sig_log.emit("  ❌ 校准前读取失败：未收到有效压力帧", "#FF3B30")
+                    # 预检都读不到有效帧时，如实反馈给界面，避免表格里写成 ERR
+                    self.sig_finish.emit("无回读", "#FF9500", None, None)
+                    return
+
+                self.sig_log.emit(f"  校准前 DUT 读数: {pre:.1f} mmHg", "#6E6E73")
+                pre_offset = abs(pre - self.target)
+                if pre_offset > self.precheck_tol:
+                    self.sig_log.emit(
+                        f"  ❌ 未加压到目标 {self.target} mmHg（当前 {pre:.1f}，"
+                        f"相差 {pre_offset:.1f} > {self.precheck_tol:.1f}），跳过本次校准",
+                        "#FF3B30")
+                    try:
+                        self.dut.write(bytes.fromhex(self.cfg["stop_cmd"]))
+                    except Exception:
+                        pass
+                    if attempt < 3:
+                        time.sleep(0.3)
+                    continue
+
+                # ② 下发校准
                 pkt = P.pkt_pack(int(self.cfg.get("calib_func", 7)),
-                                 int(self.cfg.get("calib_ctrl", 0x66)), data)
-                self.dut.write(pkt)
-                time.sleep(0.6)
-
+                                 int(self.cfg.get("calib_ctrl", 0x66)),
+                                 P.mmhg_to_le_bytes(self.target))
                 self.dut.clear_rx()
-                self.dut.write(bytes.fromhex(self.cfg["start_cmd"]))
+                self.dut.write(pkt)
+                time.sleep(self.calib_delay)
 
-                fr = self.dut.wait_frame(int(self.cfg.get("read_func", 7)),
-                                         int(self.cfg.get("read_ctrl", 0x65)), timeout=3.0)
-                dut_reply = P.parse_read_pressure(fr)
+                # ③ 校准后复读，只接受有效帧
+                dut_reply, skipped2 = self.dut.read_pressure(
+                    start_cmd, read_func, read_ctrl, timeout=3.0, retries=1)
+                for val, data_hex in skipped2:
+                    self.sig_log.emit(f"  ⚠ 已丢弃无效帧: {data_hex}（解析={val}）", "#6E6E73")
 
                 if dut_reply is not None:
                     final_dut_reply = dut_reply
@@ -69,7 +101,7 @@ class CalibWorker(QThread):
                     else:
                         self.sig_log.emit(f"  └─ 第 {attempt} 遍回读: {dut_reply:.1f} (✗ 超差，重试...)", "#FF9500")
                 else:
-                    self.sig_log.emit(f"  └─ 第 {attempt} 遍回读超时", "#FF3B30")
+                    self.sig_log.emit(f"  └─ 第 {attempt} 遍回读失败：未收到有效压力帧", "#FF3B30")
 
                 if attempt < 3:
                     time.sleep(0.3)
@@ -78,7 +110,8 @@ class CalibWorker(QThread):
             self.dut.write(bytes.fromhex(self.cfg["stop_cmd"]))
 
             if final_dut_reply is None:
-                self.sig_finish.emit("ERR", "#FF3B30", None, None)
+                # 有预检读数但校准后无回读：按“读回失败”如实上报，不写 ERR
+                self.sig_finish.emit("无回读", "#FF9500", None, None)
                 return
 
             verdict = "PASS" if passed else "FAIL"
@@ -89,7 +122,7 @@ class CalibWorker(QThread):
 
         except Exception as e:
             self.sig_log.emit(f"通信异常: {e}", "#FF3B30")
-            self.sig_finish.emit("ERR", "#FF3B30", None, None)
+            self.sig_finish.emit("异常", "#FF3B30", None, None)
 
 
 class SemiAutoWindow(QMainWindow):
@@ -102,6 +135,9 @@ class SemiAutoWindow(QMainWindow):
         self.dut = dut_service
         self.cfg = dut_cfg if dut_cfg is not None else config_store.load()["dut"]
         self.default_tol = tol_mmhg
+        # ★ 校准前预检容差：DUT 读数与目标差超过该值则不写校准
+        self.precheck_tol = float(self.cfg.get("dut_precheck_tol", 5.0))
+        self.calib_delay = float(self.cfg.get("dut_calib_delay", 0.4))
         self.worker = None
         self._identity_reading = False
 
@@ -123,7 +159,7 @@ class SemiAutoWindow(QMainWindow):
         self._is_testing = False
 
         self.setWindowTitle("血压计压力传感器半自动化校准")
-        self.resize(750, 750)
+        self.resize(750, 820)
 
         self.setStyleSheet("""
             QMainWindow { background-color: #F5F5F7; }
@@ -262,7 +298,7 @@ class SemiAutoWindow(QMainWindow):
         top_res_lay.addWidget(self.lbl_verdict)
         res_main_lay.addLayout(top_res_lay)
 
-        # 表格：随内容自适应高度
+        # 表格：限制最大高度，避免行数增多时挤压日志区
         self.table_history = QTableWidget(0, 5)
         self.table_history.setHorizontalHeaderLabels(["校准次数", "目标压力 (mmHg)", "DUT 回读 (mmHg)", "偏差", "判定"])
         self.table_history.verticalHeader().setVisible(False)
@@ -314,6 +350,7 @@ class SemiAutoWindow(QMainWindow):
         log_lay.setContentsMargins(15, 15, 15, 15)
         self.log_txt = QTextEdit()
         self.log_txt.setReadOnly(True)
+        self.log_txt.setMinimumHeight(150)
         self.log_txt.setStyleSheet("""
             QTextEdit { background: #F9F9FB; border: none; border-radius: 8px; font-family: Consolas; padding: 10px; font-size: 13px; }
             QScrollBar:vertical { width: 0px; background: transparent; }
@@ -325,14 +362,17 @@ class SemiAutoWindow(QMainWindow):
         lay.addWidget(log_card, stretch=1)
 
     def _adjust_table_height(self):
-        """根据表格行数动态调整高度"""
+        """根据表格行数动态调整高度；行数较多时封顶为 6 行高并启用纵向滚动，避免挤压日志区。"""
         header_h = self.table_history.horizontalHeader().height()
         row_count = self.table_history.rowCount()
         if row_count == 0:
             self.table_history.setFixedHeight(header_h + 60)
         else:
-            total_h = header_h + row_count * 35 + 5
+            visible_rows = min(row_count, 6)
+            total_h = header_h + visible_rows * 35 + 5
             self.table_history.setFixedHeight(total_h)
+            self.table_history.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+            self.table_history.scrollToBottom()
 
     def _on_target_changed(self, text):
         """输入框变化时，实时更新提示大字"""
@@ -365,9 +405,7 @@ class SemiAutoWindow(QMainWindow):
             if (not self._identity_reading
                     and self._dev_identity.get("mac") in (None, "", "未知")
                     and self._dev_identity.get("dut_ver") in (None, "", "未知")):
-                self._identity_reading = True
-                self.status_info.setText("MAC: 读取中…    版本: 读取中…")
-                threading.Thread(target=self._read_dut_identity, daemon=True).start()
+                self._refresh_identity_async()
         else:
             self.status_dot.setStyleSheet("color: #AEAEB2; font-size: 18px; background: transparent; border: none;")
             self.status_lbl.setText("未连接")
@@ -385,7 +423,8 @@ class SemiAutoWindow(QMainWindow):
 
     def _manual_enter(self):
         if self.dut.ser:
-            self._log(f"已连接 {self.dut.port}，无需重复扫描", "#34C759")
+            self._log(f"已连接 {self.dut.port}，正在刷新 MAC/版本...", "#34C759")
+            self._refresh_identity_async()
             return
         if self.dut.is_watching:
             self._log("扫描已由其他界面启动...", "#FF9500")
@@ -421,21 +460,23 @@ class SemiAutoWindow(QMainWindow):
             return
         self._scan_timer.start(20000)
 
+    def _refresh_identity_async(self):
+        if self._identity_reading:
+            return
+        self._identity_reading = True
+        self.status_info.setText("MAC: 读取中…    版本: 读取中…")
+        threading.Thread(target=self._read_dut_identity, daemon=True).start()
+
     def _read_dut_identity(self):
         try:
-            mac_fr = self.dut.send_cmd(self.cfg["read_mac"], 0x07, 0x90, 1.5)
-            if mac_fr:
-                info = P.parse_mac(mac_fr)
-                if info:
-                    self._dev_identity["mac"] = info.get("mac", "未知")
-            ver_fr = self.dut.send_cmd(self.cfg["read_mac_ver"], 0x05, 0x72, 1.5)
-            if ver_fr:
-                info = P.parse_mac_version(ver_fr)
-                if info:
-                    self._dev_identity["dut_ver"] = info.get("ver_num", "未知")
-                    self._dev_identity["dut_extra"] = info.get("extra_str", "")
-        except Exception:
-            pass
+            ident, logs = self.dut.read_identity(
+                self.cfg["read_mac"], 0x07, 0x90,
+                self.cfg["read_mac_ver"], 0x05, 0x72)
+            self._dev_identity.update(ident)
+            for line in logs:
+                self.sig_log.emit(line, "#6E6E73")
+        except Exception as e:
+            self.sig_log.emit(f"读取身份异常: {e}", "#FF3B30")
         self._identity_reading = False
         self.sig_identity.emit(dict(self._dev_identity))
 
@@ -449,28 +490,36 @@ class SemiAutoWindow(QMainWindow):
     def _manual_exit(self):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
-            
-        self._log("正在发送停止传感器指令 (0x67)...")
-        try:
-            if self.dut.ser:
-                self.dut.write(bytes.fromhex(self.cfg["stop_cmd"]))
-            time.sleep(0.2)
-        except Exception:
-            pass
-        try:
-            self.dut.exit_factory(close_port=True)
-        except Exception:
-            pass
-        self._log("已断开连接", "#FF3B30")
+
+        # 重置校准状态，保证退出后重新连接还能继续点击“开始校准”
+        self._is_testing = False
+        self.input_target.setEnabled(True)
+        self.btn_start.setText("开始校准")
+        self.btn_start.setEnabled(False)
+
+        self._log("正在退出产测并关闭串口...", "#FF3B30")
         self._scan_timer.stop()
         self.sig_connect_status.emit(False, "")
-        self._dev_identity["mac"] = "未知"
-        self._dev_identity["dut_ver"] = "未知"
-        self._dev_identity["dut_extra"] = ""
+        self._dev_identity = {"mac": "未知", "dut_ver": "未知", "dut_extra": ""}
+        self.status_info.setText(device_identity_text(self._dev_identity))
         self._multi_results = []
         self.table_history.setRowCount(0)
         self._adjust_table_height()
         self.btn_finish.setEnabled(False)
+
+        threading.Thread(target=self._exit_factory_async, daemon=True).start()
+
+    def _exit_factory_async(self):
+        """后台线程执行：发停止命令 → 退出产测 → 关串口，避免卡住界面。"""
+        try:
+            if self.dut.ser:
+                self.dut.write(bytes.fromhex(self.cfg["stop_cmd"]))
+                time.sleep(0.2)
+            self.dut.exit_factory(close_port=True)
+        except Exception as e:
+            self.sig_log.emit(f"退出产测异常: {e}", "#FF3B30")
+            return
+        self.sig_log.emit("已退出产测，串口已关闭", "#FF3B30")
 
     def _finish_and_report(self):
         if not self._multi_results:
@@ -487,11 +536,10 @@ class SemiAutoWindow(QMainWindow):
                 "tol": float(self.input_tol.text() or self.default_tol),
             }
             info = report_manager.save_semi_report(meta, self._multi_results)
-            self._log(f"📄 半自动化校准报告已保存: {info['html']}", "#0071E3")
             if info.get("pdf"):
-                self._log(f"📄 PDF 报告: {info['pdf']}", "#0071E3")
+                self._log(f"📄 半自动化校准报告已保存: {info['pdf']}", "#0071E3")
             else:
-                self._log("⚠ PDF 未生成（缺少 reportlab 依赖），HTML/JSON 报告不受影响", "#FF9500")
+                self._log("⚠ PDF 报告未生成（缺少 reportlab 依赖）", "#FF9500")
             
             self._multi_results = []
             self.table_history.setRowCount(0)
@@ -509,7 +557,9 @@ class SemiAutoWindow(QMainWindow):
             self._log(f"⚠ 生成报告失败: {e}", "#FF3B30")
 
     def _on_btn_clicked(self):
-        if not self.dut.ser: return
+        if not self.dut.ser:
+            self._log("设备未连接，请先点击“扫描并进入产测”", "#FF3B30")
+            return
         
         val = self.input_target.text().strip()
         if not val:
@@ -548,6 +598,11 @@ class SemiAutoWindow(QMainWindow):
         self.worker.start()
 
     def _on_ui_finish(self, verdict, color, dut_reply, diff):
+        # 退出产测后迟到的结果直接丢弃，避免把已清空的界面重新填上数据
+        if not self.dut.ser:
+            self._is_testing = False
+            return
+
         try:
             target = int(self.input_target.text())
         except:
@@ -575,7 +630,7 @@ class SemiAutoWindow(QMainWindow):
             self.lbl_res_diff.setText(f"偏差: {diff:.1f} mmHg (容差 {current_tol})")
         else:
             self.lbl_res_target.setText(f"目标: {target} mmHg")
-            self.lbl_res_dut.setText("回读: ERR")
+            self.lbl_res_dut.setText("回读: --")
             self.lbl_res_diff.setText("偏差: --")
 
         self.lbl_verdict.setText(verdict)
@@ -591,7 +646,7 @@ class SemiAutoWindow(QMainWindow):
         item_2 = QTableWidgetItem(str(target))
         item_2.setTextAlignment(Qt.AlignCenter)
         
-        dut_s = f"{dut_reply:.1f}" if dut_reply is not None else "ERR"
+        dut_s = f"{dut_reply:.1f}" if dut_reply is not None else "--"
         item_3 = QTableWidgetItem(dut_s)
         item_3.setTextAlignment(Qt.AlignCenter)
         
@@ -622,7 +677,7 @@ class SemiAutoWindow(QMainWindow):
         self.input_target.setFocus()
         self.input_target.selectAll()
 
-        self.btn_start.setEnabled(True)
+        self.btn_start.setEnabled(self.dut.ser is not None)
         self.btn_start.setText("开始校准")
         self.btn_finish.setEnabled(True)
         

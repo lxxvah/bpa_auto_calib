@@ -1,9 +1,42 @@
 # ui_qt/widgets.py
 from PySide6.QtWidgets import (QFrame, QPushButton, QGraphicsDropShadowEffect,
-                              QLabel, QSizePolicy)
+                              QLabel, QSizePolicy, QWidget, QHBoxLayout,
+                              QCheckBox, QLineEdit)
 from PySide6.QtGui import (QPainter, QPainterPath, QColor, QLinearGradient,
-                           QFont, QFontMetrics)
+                           QFont, QFontMetrics, QIntValidator)
 from PySide6.QtCore import Qt, QRectF
+
+
+class PointRow(QWidget):
+    """校准压力点行（勾选 + 数值 + 删除），单/多通道界面共用。"""
+    def __init__(self, mmhg, enabled, on_delete):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.cb = QCheckBox(); self.cb.setChecked(enabled)
+        self.entry = QLineEdit(str(mmhg))
+        self.entry.setFixedWidth(55)
+        self.entry.setAlignment(Qt.AlignCenter)
+        self.entry.setValidator(QIntValidator(20, 300))
+        self.entry.setStyleSheet("QLineEdit { border: 1px solid #E5E5EA; border-radius: 6px; padding: 3px; background-color: #FFFFFF; font-weight: bold; color: #1D1D1F; }")
+        unit = QLabel("mmHg"); unit.setStyleSheet("color: #6E6E73; font-size: 11px;")
+        self.del_btn = QPushButton("×")
+        self.del_btn.setFixedSize(20, 20)
+        self.del_btn.setStyleSheet("QPushButton { background: transparent; color: #AEAEB2; font-weight: bold; border: none; font-size: 16px; } QPushButton:hover { color: #FF3B30; }")
+        self.del_btn.clicked.connect(lambda: on_delete(self))
+        lay.addWidget(self.cb); lay.addWidget(self.entry)
+        lay.addWidget(unit); lay.addWidget(self.del_btn)
+
+    def set_enabled_state(self, state):
+        self.cb.setEnabled(state)
+        self.entry.setEnabled(state)
+        self.del_btn.setEnabled(state)
+
+    def get_val(self):
+        try: return int(self.entry.text())
+        except Exception: return 0
+    def is_checked(self): return self.cb.isChecked()
 
 
 class ShrinkLabel(QLabel):

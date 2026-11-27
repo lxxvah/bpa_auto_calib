@@ -3,6 +3,8 @@ import os, struct, platform, threading, queue, time
 from ctypes import *
 from enum import Enum
 
+MAX_TRACE = 60000
+
 
 class BPAStatus(Enum):
     Idle = 0
@@ -33,6 +35,25 @@ def get_lib_path():
 
 
 class BPAService:
+    # ---- 泄压/归零参数（由 configure_timing 用 config 的 timing 段覆盖）----
+    # 判定“回到 0 点”的阈值。原来的 5 mmHg 会让下一轮加压带着残压起步。
+    zero_threshold = 1.0
+    # 主动泄压最长等待（秒）。回到 0 点会立即返回，不做固定等待。
+    deflate_timeout = 5.0
+    # 是否打开快速泄气阀加速泄压（BPAValve.FastValve = 3）
+    use_fast_valve = True
+    deflate_valve = 3
+    # 回到 0 点后是否重新归零，消除传感器零点漂移
+    rebase_zero_each_test = True
+    # 压力需持续低于阈值的时间，避免瞬时经过 0 点就误判
+    zero_stable_secs = 0.3
+    # 校准前归零：每次“打开使能”后判断一次压力的最大尝试次数
+    zero_retries = 3
+    # 打开使能后等待零点偏置生效的时间
+    zero_settle_secs = 0.3
+    # 单次判断压力的采样时长（取均值，避免单点噪声）
+    zero_check_secs = 0.3
+
     def __init__(self, ui_q):
         self.ui_q = ui_q
         self._sdk = cdll.LoadLibrary(get_lib_path())
@@ -42,6 +63,11 @@ class BPAService:
         self._finish_evt = threading.Event()
         self.current_pressure = 0.0
         self._sampling_active = False
+
+        # ========== 压力波形采集（供校准报告绘图） ==========
+        self._trace_lock = threading.Lock()
+        self._trace = []
+        self._trace_on = False
 
         self._gen = 0
         self._gen_lock = threading.Lock()
@@ -55,18 +81,192 @@ class BPAService:
 
         self._init_done = False
 
+    # ------------------------------------------------------------------
+    # SDK 能力封装：BPAEnableAirPort 只改本地阀门掩码，
+    # BPAUpdateAirPort 才真正把掩码下发给硬件（BPA700.h 未收录）。
+    # ------------------------------------------------------------------
+    def configure_timing(self, timing):
+        """用 config.json 的 timing 段覆盖泄压/归零参数。"""
+        t = timing or {}
+        try:
+            self.zero_threshold = float(t.get("bpa_zero_mmhg", self.zero_threshold))
+            self.deflate_timeout = float(t.get("bpa_deflate_timeout_secs", self.deflate_timeout))
+            self.use_fast_valve = bool(t.get("bpa_fast_valve", self.use_fast_valve))
+            self.deflate_valve = int(t.get("bpa_deflate_valve", self.deflate_valve))
+            self.rebase_zero_each_test = bool(t.get("bpa_rebase_zero", self.rebase_zero_each_test))
+            self.zero_stable_secs = float(t.get("bpa_zero_stable_secs", self.zero_stable_secs))
+            self.zero_retries = int(t.get("bpa_zero_retries", self.zero_retries))
+            self.zero_settle_secs = float(t.get("bpa_zero_settle_secs", self.zero_settle_secs))
+            self.zero_check_secs = float(t.get("bpa_zero_check_secs", self.zero_check_secs))
+        except Exception:
+            pass
+
+    def _sdk_call(self, name, *args):
+        """安全调用 SDK 函数；函数不存在或调用异常时返回 None。"""
+        fn = getattr(self._sdk, name, None)
+        if fn is None:
+            return None
+        try:
+            return fn(*args)
+        except Exception:
+            return None
+
+    def _apply_valve(self, valve, on):
+        """开关某个气阀并立即下发到硬件（不依赖下一次测试）。"""
+        if self._sdk_call("BPAEnableAirPort", int(valve), bool(on)) is None:
+            return False
+        self._sdk_call("BPAUpdateAirPort")
+        return True
+
+    def ensure_zero(self, abort_evt=None, timeout=None):
+        """主动泄压并确认压力真正回到 0 点。
+
+        流程：停测试 → 开快速泄气阀 → 等压力 <= zero_threshold
+        并持续 zero_stable_secs → 关快速泄气阀 → 常压下重新归零。
+
+        返回 (是否回到 0 点, 最终压力)。
+        """
+        timeout = self.deflate_timeout if timeout is None else float(timeout)
+        with self._state_lock:
+            if not self.is_connected:
+                return True, self.current_pressure
+
+        self._sdk_call("BPAStopTest")
+        if self.use_fast_valve:
+            self._apply_valve(self.deflate_valve, True)
+
+        deadline = time.time() + timeout
+        pressure = self.current_pressure
+        stable_since = None
+        aborted_at = None
+        while time.time() < deadline:
+            pressure = self.current_pressure
+            if pressure <= self.zero_threshold:
+                if stable_since is None:
+                    stable_since = time.time()
+                elif time.time() - stable_since >= self.zero_stable_secs:
+                    break
+            else:
+                stable_since = None
+
+            # 中止时仍然要泄压（安全第一），但最多再等 1.5s，避免拖慢退出
+            if abort_evt is not None and abort_evt.is_set():
+                if aborted_at is None:
+                    aborted_at = time.time()
+                elif time.time() - aborted_at >= 1.5:
+                    break
+            time.sleep(0.05)
+
+        if self.use_fast_valve:
+            self._apply_valve(self.deflate_valve, False)
+
+        ok = pressure <= self.zero_threshold
+        if ok and self.rebase_zero_each_test:
+            # 只在常压下归零，避免把残压错当成零点
+            self._sdk_call("BPARebaseZero", True)
+        return ok, pressure
+
+    def _stable_pressure(self, secs=None, abort_evt=None):
+        """在 secs 秒内多次读取当前压力并取均值（不依赖采样队列）。"""
+        secs = self.zero_check_secs if secs is None else float(secs)
+        t0 = time.time()
+        vals = []
+        while time.time() - t0 < secs:
+            if abort_evt is not None and abort_evt.is_set():
+                break
+            vals.append(self.current_pressure)
+            time.sleep(0.05)
+        if not vals:
+            return self.current_pressure
+        return sum(vals) / len(vals)
+
+    def _wait_secs(self, secs, abort_evt=None):
+        """等待指定秒数；期间收到中止信号则返回 False。"""
+        t_end = time.time() + max(0.0, float(secs))
+        while time.time() < t_end:
+            if abort_evt is not None and abort_evt.is_set():
+                return False
+            time.sleep(0.05)
+        return True
+
+    def zero_before_calibration(self, abort_evt=None):
+        """自动校准前的 BPA 归零流程：
+
+        1) 常压下判断压力是否为 0，是则直接开始；
+        2) 否则先物理泄压（避免把真实残压用软件零点“藏”起来）；
+        3) 仍不为 0 时，每次「泄压 → 关使能 → 开使能 → 判断压力」，
+           最多 zero_retries 次；
+        4) 仍不为 0 返回 False，调用方必须中止校准。
+
+        返回 (是否归零成功, 最终压力)。
+        """
+        t0 = time.time()
+        p = self._stable_pressure(abort_evt=abort_evt)
+        self.ui_q.put(("progress",
+                       f"▶ BPA 预归零检查：当前 {p:.1f} mmHg（阈值 {self.zero_threshold:.1f}）"))
+        if p <= self.zero_threshold:
+            self.ui_q.put(("progress", "✅ 常压下压力已为 0，直接开始自动校准"))
+            return True, p
+
+        # 先物理泄压：只靠归零开关会把真实残压变成“假 0”
+        ok, p = self.ensure_zero(abort_evt=abort_evt)
+        if ok and p <= self.zero_threshold:
+            self.ui_q.put(("progress", f"✅ 泄压后已回到 0 点（{p:.1f} mmHg）"))
+            return True, p
+        self.ui_q.put(("progress",
+                       f"⚠ 泄压后仍有残压 {p:.1f} mmHg，开始归零使能重试"))
+
+        for i in range(1, self.zero_retries + 1):
+            if abort_evt is not None and abort_evt.is_set():
+                return False, p
+
+            # 每次重试都先物理泄压，避免把真实残压用软件零点“藏”起来
+            ok, p = self.ensure_zero(abort_evt=abort_evt)
+            if ok and p <= self.zero_threshold:
+                self.ui_q.put(("progress",
+                               f"✅ 第 {i} 次泄压后已回到 0 点（{p:.1f} mmHg）"))
+                return True, p
+
+            # 归零是使能开关：先关闭再打开，设备才会重新取零点
+            self._sdk_call("BPARebaseZero", False)
+            if not self._wait_secs(self.zero_settle_secs, abort_evt):
+                return False, p
+            ret = self._sdk_call("BPARebaseZero", True)
+            if not self._wait_secs(self.zero_settle_secs, abort_evt):
+                return False, p
+
+            p = self._stable_pressure(abort_evt=abort_evt)
+            flag = "" if ret is None else ("，返回值 " + ("成功" if ret else "失败"))
+            self.ui_q.put(("progress",
+                           f"  归零 {i}/{self.zero_retries}：泄压 → 关 → 开使能{flag} → "
+                           f"{p:.1f} mmHg"))
+            if p <= self.zero_threshold:
+                self.ui_q.put(("progress",
+                               f"✅ BPA 已归零（{p:.1f} mmHg，耗时 {time.time()-t0:.1f}s，"
+                               f"归零 {i} 次）"))
+                return True, p
+
+        self.ui_q.put(("progress",
+                       f"❌ BPA 归零失败：{self.zero_retries} 次后仍为 {p:.1f} mmHg，"
+                       f"已中止校准。请手动将 BPA700 归零（前面板 Null 键）后重试，"
+                       f"并检查气路/阀门是否泄净"))
+        return False, p
+
     def connect(self):
         def task():
             try:
                 if not self._init_done:
+                    self.ui_q.put(("progress", "▶ 正在初始化 BPA700 SDK..."))
                     try:
                         self._sdk.BPAInit(self._connected_cb)
                         self._init_done = True
+                        self.ui_q.put(("progress", "✅ SDK 初始化完成"))
                     except Exception as e:
                         self.ui_q.put(("bpa_status", "disconnected",
                                        f"BPAInit 失败: {e}"))
                         return
 
+                self.ui_q.put(("progress", "▶ 正在连接 BPA700（自动端口，超时 5000ms）..."))
                 self.ui_q.put(("bpa_status", "connecting", "连接中..."))
                 if self._sdk.BPAConnect(c_uint(-1), c_uint(5000)):
                     with self._state_lock:
@@ -76,13 +276,19 @@ class BPAService:
                     try: self._sdk.BPARebaseZero(True)
                     except Exception: pass
                     time.sleep(0.2)
-                    try: self._sdk.BPAEnableAirPort(0, True)
+                    try:
+                        self._sdk.BPAEnableAirPort(0, True)
+                        # 立即下发阀门状态，连接后端口即为通气状态
+                        self._sdk_call("BPAUpdateAirPort")
                     except Exception: pass
+                    self.ui_q.put(("progress",
+                                   "  └─ 压力单位 mmHg / 通气口 Port1 已开启 / 归零使能已打开"))
                     self.ui_q.put(("bpa_status", "connected", "已连接"))
                     try:
                         self._sdk.BPAStartSampling(self._sampling_cb)
                         with self._state_lock:
                             self._sampling_active = True
+                        self.ui_q.put(("progress", "✅ BPA700 实时采样已启动"))
                     except Exception as e:
                         self.ui_q.put(("progress", f"启动采样异常: {e}"))
                 else:
@@ -123,6 +329,11 @@ class BPAService:
             active = self._sampling_active
         if active:
             self._sampling_q.put(data)
+        with self._trace_lock:
+            if self._trace_on:
+                self._trace.append((time.time(), data))
+                if len(self._trace) > MAX_TRACE:
+                    del self._trace[:len(self._trace) - MAX_TRACE]
 
     def _on_static(self, status, wait_time, index):
         with self._gen_lock:
@@ -142,9 +353,17 @@ class BPAService:
                 self.ui_q.put(("progress", "❌ BPA 未连接，无法加压"))
                 return False
 
-        try: self._sdk.BPAStopTest()
-        except Exception: pass
-        time.sleep(0.2)
+        # 残压清零：上一次测试若没泄到 0 点，先主动泄到 0 点再开始，
+        # 否则本轮稳压值会整体偏移（残压 + 零点漂移），验证点必然超差。
+        if self.current_pressure > self.zero_threshold:
+            ok_zero, residual = self.ensure_zero(abort_evt=abort_evt)
+            if not ok_zero:
+                self.ui_q.put(("progress",
+                               f"⚠ 加压前泄压未回到 0 点（{residual:.1f} mmHg），仍尝试加压"))
+        else:
+            try: self._sdk.BPAStopTest()
+            except Exception: pass
+            time.sleep(0.1)
 
         while not self._sampling_q.empty():
             try: self._sampling_q.get_nowait()
@@ -183,32 +402,41 @@ class BPAService:
         except Exception: pass
         return False
 
-    def stop_pressure(self, abort_evt=None):
-        """强制复位并泄压；abort 时快速返回，不再等 3s 排空。"""
-        try: self._sdk.BPAStopTest()
-        except Exception: pass
+    def start_trace(self):
+        """开始记录压力波形（时间戳, 压力 mmHg）。"""
+        with self._trace_lock:
+            self._trace = []
+            self._trace_on = True
 
-        t0 = time.time()
-        while time.time() - t0 < 3.0:
-            # ★ 支持中止：用户点退出/中止时立刻返回，不让 UI 等 3s
-            if abort_evt is not None and abort_evt.is_set():
-                break
-            with self._state_lock:
-                connected = self.is_connected
-            if not connected:
-                break
-            if self.current_pressure < 5.0:
-                break
-            time.sleep(0.05)
+    def stop_trace(self):
+        """停止记录并返回本段波形。"""
+        with self._trace_lock:
+            self._trace_on = False
+            return list(self._trace)
+
+    def stop_pressure(self, abort_evt=None):
+        """停止当前测试并主动泄压到 0 点。
+
+        不再用「3s / <5 mmHg」的粗略判定：残压会让下一轮加压与验证超差。
+        回到 0 点会立即返回，只有真泄不动时才等到 deflate_timeout。
+        """
+        try:
+            self.ensure_zero(abort_evt=abort_evt)
+        except Exception:
+            try: self._sdk.BPAStopTest()
+            except Exception: pass
 
         self._finish_evt.clear()
         # 极短等待，让 SDK 内部状态收敛
         time.sleep(0.05)
 
-    def average_pressure(self, duration=5.0, abort_evt=None):
-        """稳压后采集 duration 秒的实际气压，返回均值/极差/样本数。
+    def average_pressure(self, duration=5.0, abort_evt=None,
+                         min_secs=None, stable_range=None, stable_window=0.5):
+        """稳压后采集实际气压，返回均值/极差/样本数/采样耗时。
 
         只统计稳压窗口内的采样，加压过程中的历史采样会被丢弃。
+        ★ 自适应提前结束：采满 min_secs 后，若最近 stable_window 秒内的极差
+          <= stable_range（说明已真正稳定），立即返回，不再等满 duration。
         abort 时返回 None。
         """
         while True:
@@ -217,29 +445,32 @@ class BPAService:
             except queue.Empty:
                 break
 
-        samples = []
+        samples = []   # (时间戳, 压力)
         t0 = time.time()
-        while time.time() - t0 < duration:
+        while True:
+            now = time.time()
+            elapsed = now - t0
+            if elapsed >= duration:
+                break
+            if min_secs is not None and stable_range is not None and elapsed >= min_secs:
+                recent = [v for t, v in samples if now - t >= stable_window]
+                if len(recent) >= 10 and (max(recent) - min(recent)) <= stable_range:
+                    break
             if abort_evt is not None and abort_evt.is_set():
                 return None
             try:
-                samples.append(self._sampling_q.get(timeout=0.05))
+                samples.append((time.time(), self._sampling_q.get(timeout=0.05)))
             except queue.Empty:
                 continue
 
         if not samples:
             return None
+        vals = [v for _, v in samples]
         return {
-            "mean": sum(samples) / len(samples),
-            "min": min(samples),
-            "max": max(samples),
-            "range": max(samples) - min(samples),
-            "count": len(samples),
+            "mean": sum(vals) / len(vals),
+            "min": min(vals),
+            "max": max(vals),
+            "range": max(vals) - min(vals),
+            "count": len(vals),
+            "secs": time.time() - t0,
         }
-
-    def get_wait_stable_time(self):
-        try:
-            self._sdk.BPAGetWaitStableTime.restype = c_int
-            return int(self._sdk.BPAGetWaitStableTime())
-        except Exception:
-            return 0

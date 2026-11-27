@@ -10,7 +10,9 @@
     "calib_func": 7,
     "calib_ctrl": 102,
     "read_func": 7,
-    "read_ctrl": 101
+    "read_ctrl": 101,
+    "dut_calib_delay": 0.4,
+    "dut_precheck_tol": 5.0
   },
   "points": [
     {
@@ -38,6 +40,9 @@
     "tol_mmhg": 0.9,
     "retry": 2
   },
+  "multi": {
+    "max_slots": 4
+  },
   "timing": {
     "bpa_sample_secs": 5.0,
     "bpa_spike_range": 2.0,
@@ -45,6 +50,15 @@
     "pressurize_max_hold": 100,
     "dut_cmd_delay": 0.2,
     "dut_read_timeout": 1.5,
-    "dut_loop_delay": 1.0
+    "dut_loop_delay": 1.0,
+    "bpa_zero_mmhg": 1.0,
+    "bpa_deflate_timeout_secs": 5.0,
+    "bpa_zero_stable_secs": 0.3,
+    "bpa_fast_valve": true,
+    "bpa_deflate_valve": 3,
+    "bpa_rebase_zero": true,
+    "bpa_zero_retries": 3,
+    "bpa_zero_settle_secs": 0.3,
+    "bpa_zero_check_secs": 0.3
   }
 }

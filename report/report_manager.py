@@ -1,6 +1,6 @@
 # report/report_manager.py
 import os
-import json
+import math
 import datetime
 from html import escape
 
@@ -14,6 +14,7 @@ try:
     from reportlab.pdfbase.cidfonts import UnicodeCIDFont
     from reportlab.pdfbase.ttfonts import TTFont
     from reportlab.pdfgen import canvas
+    from reportlab.graphics.shapes import Drawing, Line, PolyLine, String
     from reportlab.platypus import (BaseDocTemplate, Frame, PageTemplate,
                                     Paragraph, Spacer, Table, TableStyle)
     from reportlab.platypus.flowables import HRFlowable
@@ -47,6 +48,8 @@ WARN_FG, WARN_BG = "#92400E", "#FEF3C7"
 MARGIN_X = 18 * mm
 MARGIN_TOP = 18 * mm
 MARGIN_BOTTOM = 20 * mm
+
+INK = "#1D1D1F"
 
 _FONT_REG = "Helvetica"
 _FONT_BOLD = "Helvetica"
@@ -226,6 +229,86 @@ def _data_table(headers, rows, fractions, frame_w):
     return t
 
 
+def _decimate(trace, buckets=400):
+    """按桶保留 min/max，压缩到 <= 2*buckets 个点，波形峰值不丢。"""
+    n = len(trace)
+    if n <= buckets:
+        return list(trace)
+    step = max(1, int(math.ceil(n / float(buckets))))
+    out = []
+    for i in range(0, n, step):
+        chunk = trace[i:i + step]
+        if not chunk:
+            continue
+        lo = min(chunk, key=lambda x: x[1])
+        hi = max(chunk, key=lambda x: x[1])
+        out.extend([lo, hi] if lo[0] <= hi[0] else [hi, lo])
+    return out
+
+
+def _waveform_bounds(pts):
+    """时间跨度 + 按 1/2/2.5/5 取整的纵轴范围与网格数。"""
+    t0 = pts[0][0]
+    dur = max(0.1, pts[-1][0] - t0)
+    lo = min(p[1] for p in pts)
+    hi = max(p[1] for p in pts)
+    if hi - lo < 10:
+        mid = (hi + lo) / 2.0
+        lo, hi = mid - 5.0, mid + 5.0
+    raw = (hi - lo) / 4.0
+    mag = 10 ** math.floor(math.log10(raw)) if raw > 0 else 1.0
+    step = mag
+    for m in (1, 2, 2.5, 5, 10):
+        if raw / mag <= m:
+            step = m * mag
+            break
+    lo = math.floor(lo / step) * step
+    hi = math.ceil(hi / step) * step
+    divs = max(2, int(round((hi - lo) / step)))
+    return t0, dur, lo, hi, divs
+
+
+def _waveform_flowable(trace, frame_w, height=50 * mm):
+    """压力-时间波形图（reportlab 原生绘制，风格与报告一致）。"""
+    pts = _decimate(trace)
+    d = Drawing(frame_w, height)
+    pad_l, pad_r, pad_b, pad_t = 13 * mm, 5 * mm, 9 * mm, 6 * mm
+    x0, x1 = pad_l, frame_w - pad_r
+    y0, y1 = pad_b, height - pad_t
+
+    if not pts:
+        d.add(String(frame_w / 2, height / 2 - 3, "无压力波形数据",
+                     fontName=_FONT_REG, fontSize=9,
+                     fillColor=colors.HexColor(MUTED), textAnchor="middle"))
+        return d
+
+    t0, dur, lo, hi, divs = _waveform_bounds(pts)
+
+    for i in range(divs + 1):
+        yy = y0 + (y1 - y0) * i / divs
+        d.add(Line(x0, yy, x1, yy, strokeColor=colors.HexColor(LINE), strokeWidth=0.4))
+        d.add(String(x0 - 2.5 * mm, yy - 2.3, "%d" % (lo + (hi - lo) * i / divs),
+                     fontName=_FONT_REG, fontSize=7.5,
+                     fillColor=colors.HexColor(MUTED), textAnchor="end"))
+
+    d.add(Line(x0, y0, x0, y1, strokeColor=colors.HexColor(GRID), strokeWidth=0.6))
+    d.add(Line(x0, y0, x1, y0, strokeColor=colors.HexColor(GRID), strokeWidth=0.6))
+    d.add(String(x0, y1 + 2 * mm, "压力 (mmHg)", fontName=_FONT_REG, fontSize=8,
+                 fillColor=colors.HexColor(MUTED), textAnchor="start"))
+
+    for frac, anchor in ((0.0, "start"), (0.5, "middle"), (1.0, "end")):
+        d.add(String(x0 + (x1 - x0) * frac, y0 - 5.5 * mm,
+                     "%.0f s" % (dur * frac), fontName=_FONT_REG, fontSize=7.5,
+                     fillColor=colors.HexColor(MUTED), textAnchor=anchor))
+
+    flat = []
+    for t, v in pts:
+        flat.append(x0 + (t - t0) / dur * (x1 - x0))
+        flat.append(y0 + (v - lo) / (hi - lo) * (y1 - y0))
+    d.add(PolyLine(flat, strokeColor=colors.HexColor("#0071E3"), strokeWidth=0.8))
+    return d
+
+
 def _render_pdf(path_pdf, spec):
     if not _HAS_REPORTLAB:
         return False
@@ -267,19 +350,33 @@ def _render_pdf(path_pdf, spec):
                           spec["verdict_kind"], frame_w),
         ]
 
-        story += _section("一、设备信息")
+        _CN = ["", "一", "二", "三", "四", "五", "六", "七"]
+        sec = [0]
+
+        def _sec(title):
+            sec[0] += 1
+            return _section(f"{_CN[min(sec[0], len(_CN) - 1)]}、{title}")
+
+        story += _sec("设备信息")
         story.append(_meta_table(spec["meta_pairs"], frame_w))
 
-        story += _section("二、校准结果")
+        story += _sec("校准结果")
         story.append(_data_table(spec["headers"], spec["rows"],
                                  spec["col_fractions"], frame_w))
 
+        if spec.get("trace"):
+            story += _sec("压力波形（BPA 实测）")
+            story.append(_waveform_flowable(spec["trace"], frame_w))
+            story.append(_px("曲线为 BPA700 实时采样的气压实测值，横轴为本次校准耗时。",
+                             7.5, MUTED, False, TA_LEFT))
+            story.append(Spacer(1, 2 * mm))
+
         if spec.get("verify_headers"):
-            story += _section("三、边界压力验证（80 / 270 mmHg）")
+            story += _sec("边界压力验证（80 / 270 mmHg）")
             story.append(_data_table(spec["verify_headers"], spec["verify_rows"],
                                      spec["verify_col_fractions"], frame_w))
 
-        story += _section(spec.get("note_title", "四、备注"))
+        story += _sec("备注")
         story.append(_px(spec["note"], 8, MUTED, False, TA_LEFT))
 
         doc.build(story, canvasmaker=_NumberedCanvas)
@@ -297,50 +394,14 @@ def _now_str():
 def _file_stamp():
     return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
-def _write_json(path_json, data):
-    try:
-        with open(path_json, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        return True
-    except Exception:
-        return False
+def _safe_mac(mac):
+    s = str(mac or "未知").strip()
+    for ch in '\\/:*?"<>|':
+        s = s.replace(ch, "")
+    return s.replace(" ", "") or "未知"
 
-def _write_html(path_html, html):
-    try:
-        with open(path_html, "w", encoding="utf-8") as f:
-            f.write(html)
-        return True
-    except Exception:
-        return False
-
-_CSS = """
-<style>
-  body { font-family: 'Microsoft YaHei', Arial, sans-serif; margin: 24px; color: #1D1D1F; background: #FFF; }
-  h1 { font-size: 22px; margin: 0 0 4px 0; }
-  .sub { color: #6E6E73; font-size: 12px; margin-bottom: 18px; }
-  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 13px; }
-  th, td { border: 1px solid #E5E5EA; padding: 8px 10px; text-align: center; vertical-align: middle; }
-  th { background: #F5F5F7; font-weight: bold; }
-  .ok   { color: #166534; background: #DCFCE7; font-weight: bold; text-align: center; }
-  .fail { color: #991B1B; background: #FEE2E2; font-weight: bold; text-align: center; }
-  .warn { color: #92400E; background: #FEF3C7; font-weight: bold; text-align: center; }
-  .verdict-ok   { color: #166534; font-size: 18px; font-weight: bold; }
-  .verdict-fail { color: #991B1B; font-size: 18px; font-weight: bold; }
-  .kv { width: 100%; font-size: 13px; }
-  .kv td { border: none; padding: 3px 10px 3px 0; text-align: center; vertical-align: middle; }
-  .kv td.k { color: #6E6E73; width: 140px; }
-  hr { border: none; border-top: 1px solid #E5E5EA; margin: 18px 0; }
-</style>
-"""
-
-
-def _badge(pass_flag):
-    if pass_flag is True:
-        return '<span class="ok">PASS</span>'
-    if pass_flag is False:
-        return '<span class="fail">FAIL</span>'
-    return '<span class="warn">ERR</span>'
-
+def _report_pdf_path(folder, mac, ts):
+    return os.path.join(folder, f"血压计_{_safe_mac(mac)}_{ts}.pdf")
 
 def _diff_text(bpa, dut):
     if bpa is None or dut is None:
@@ -355,59 +416,26 @@ def _num_text(value):
     return f"{value:.2f}" if isinstance(value, (int, float)) else "ERR"
 
 
-def save_auto_report(meta, results, verify_results, abort_flag=False):
+def save_auto_report(meta, results, verify_results, abort_flag=False, trace=None):
     _ensure_dir(AUTO_DIR)
     ts = _file_stamp()
     report_id = f"AUTO-{ts}"
-    path_html = os.path.join(AUTO_DIR, f"auto_report_{ts}.html")
-    path_json = os.path.join(AUTO_DIR, f"auto_report_{ts}.json")
-    path_pdf = os.path.join(AUTO_DIR, f"auto_report_{ts}.pdf")
+    path_pdf = _report_pdf_path(AUTO_DIR, meta.get("mac"), ts)
 
     all_points = list(results) + list(verify_results or [])
     if abort_flag:
         final = "ABORTED"
         kind = "WARN"
-        verdict_html = '<span class="verdict-fail">已中止</span>'
         verdict_text = "已中止"
     elif not all_points:
         final = "EMPTY"
         kind = "WARN"
-        verdict_html = '<span class="verdict-fail">无数据</span>'
         verdict_text = "无数据"
     else:
         all_pass = all(bool(r.get("pass")) for r in all_points)
         final = "PASS" if all_pass else "FAIL"
         kind = "PASS" if all_pass else "FAIL"
-        verdict_html = ('<span class="verdict-ok">PASS · 全部通过</span>'
-                        if all_pass else
-                        '<span class="verdict-fail">FAIL · 存在超差</span>')
         verdict_text = "PASS · 全部通过" if all_pass else "FAIL · 存在超差"
-
-    json_data = {
-        "type": "auto",
-        "report_id": report_id,
-        "meta": meta,
-        "results": results,
-        "verify_results": verify_results or [],
-        "final": final,
-    }
-    _write_json(path_json, json_data)
-
-    def _rows(items, label_prefix=""):
-        if not items:
-            return ('<tr><td colspan="6" align="center" valign="middle" '
-                    'style="color:#AEAEB2;">无</td></tr>')
-        out = []
-        for i, r in enumerate(items, 1):
-            out.append(
-                f'<tr><td align="center" valign="middle">{label_prefix}{i}</td>'
-                f'<td align="center" valign="middle">{escape(str(r.get("target", "")))}</td>'
-                f'<td align="center" valign="middle">{_num_text(r.get("bpa"))}</td>'
-                f'<td align="center" valign="middle">{_num_text(r.get("dut"))}</td>'
-                f'<td align="center" valign="middle">{_diff_text(r.get("bpa"), r.get("dut"))}</td>'
-                f'<td align="center" valign="middle">{_badge(r.get("pass"))}</td></tr>'
-            )
-        return "".join(out)
 
     def _pdf_rows(items):
         rows = []
@@ -435,42 +463,6 @@ def save_auto_report(meta, results, verify_results, abort_flag=False):
         ("是否含边界验证", "是" if meta.get("do_verify") else "否"),
         ("报告编号", report_id),
     ]
-    meta_rows = "".join(
-        f"<tr><td class='k' align='center' valign='middle'>{escape(k)}</td>"
-        f"<td align='center' valign='middle'>{escape(str(v))}</td></tr>"
-        for k, v in meta_pairs
-    )
-
-    html = f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8">
-<title>自动化校准报告 {ts}</title>{_CSS}</head><body>
-<h1>血压计压力传感器 · 自动化校准报告</h1>
-<div class="sub">报告编号：{report_id} · 生成时间：{_now_str()} · 文件：{os.path.basename(path_html)}</div>
-
-<h3>一、设备详情</h3>
-<table class="kv">{meta_rows}</table>
-
-<h3>二、校准结果</h3>
-<table>
-  <thead><tr><th>#</th><th>目标压力 (mmHg)</th><th>BPA 实际 (mmHg)</th><th>DUT 回读 (mmHg)</th><th>|BPA-DUT|</th><th>判定</th></tr></thead>
-  <tbody>{_rows(results)}</tbody>
-</table>
-
-<h3>三、边界压力验证（80 / 270 mmHg）</h3>
-<table>
-  <thead><tr><th>#</th><th>目标压力 (mmHg)</th><th>BPA 实际 (mmHg)</th><th>DUT 回读 (mmHg)</th><th>|BPA-DUT|</th><th>判定</th></tr></thead>
-  <tbody>{_rows(verify_results or [], "V")}</tbody>
-</table>
-
-<hr>
-<h3>四、最终结论</h3>
-<p>{verdict_html}</p>
-<p style="color:#92400E;font-size:12px;">注：标"未知"表示设备不支持对应读取命令，不影响校准结果判定。</p>
-<p style="color:#6E6E73;font-size:12px;">本报告由「血压计压力传感器自动化校准」自动生成，仅供产线追溯使用。</p>
-</body></html>
-"""
-    _write_html(path_html, html)
-
     passed = sum(1 for r in all_points if r.get("pass") is True)
     failed = sum(1 for r in all_points if r.get("pass") is False)
     stats = f"点位 {len(all_points)} · 通过 {passed} · 超差 {failed}"
@@ -490,14 +482,216 @@ def save_auto_report(meta, results, verify_results, abort_flag=False):
                            "DUT 回读 (mmHg)", "|BPA-DUT|", "判定"],
         "verify_col_fractions": [0.08, 0.17, 0.19, 0.19, 0.19, 0.18],
         "verify_rows": _pdf_rows(verify_results or []),
-        "note_title": ("四、备注" if verify_results else "三、备注"),
+        "trace": trace or [],
         "note": ("注：标\"未知\"表示设备不支持对应读取命令，不影响校准结果判定。"
                  "本报告由「血压计压力传感器自动化校准」自动生成，仅供产线追溯使用。"),
     }
     has_pdf = _render_pdf(path_pdf, spec)
 
-    return {"html": path_html, "json": path_json,
-            "pdf": path_pdf if has_pdf else "", "final": final}
+    return {"pdf": path_pdf if has_pdf else "", "final": final}
+
+
+# =====================================================================
+# 多产品批量校准报告（与单设备报告解耦）
+# 结构：批次总览 + 每台设备（槽位/MAC + 校准表 + 验证表）依次列出
+# =====================================================================
+def save_multi_report(batch_meta, channels, trace=None, abort_flag=False):
+    """生成一份合并的多设备校准报告。
+
+    batch_meta: {"tol_mmhg", "start_time", "end_time", "do_verify"}
+    channels: [{"slot", "meta": {mac, dut_ver, dut_extra, dut_port},
+                "results": [...], "verify": [...]}]
+    """
+    # 必须在构建 story（_px 创建 ParagraphStyle）之前注册中文字体，
+    # 否则样式会固化成 Helvetica，中文渲染乱码。
+    if _HAS_REPORTLAB:
+        _ensure_fonts()
+    _ensure_dir(AUTO_DIR)
+    ts = _file_stamp()
+    report_id = f"MULTI-{ts}"
+    path_pdf = os.path.join(AUTO_DIR, f"血压计批量校准_{ts}.pdf")
+
+    # ---- 总判定：所有设备所有点位都 pass 才 PASS ----
+    all_points = []
+    for ch in channels:
+        all_points.extend(ch.get("results") or [])
+        all_points.extend(ch.get("verify") or [])
+
+    if abort_flag:
+        final = "ABORTED"
+        kind = "WARN"
+        verdict_text = "已中止"
+    elif not all_points:
+        final = "EMPTY"
+        kind = "WARN"
+        verdict_text = "无数据"
+    else:
+        all_pass = all(bool(r.get("pass")) for r in all_points)
+        final = "PASS" if all_pass else "FAIL"
+        kind = "PASS" if all_pass else "FAIL"
+        verdict_text = "PASS · 全部通过" if all_pass else "FAIL · 存在超差"
+
+    passed = sum(1 for r in all_points if r.get("pass") is True)
+    failed = sum(1 for r in all_points if r.get("pass") is False)
+    stats = (f"设备 {len(channels)} 台 · 点位 {len(all_points)} · "
+             f"通过 {passed} · 超差 {failed}")
+
+    # ---- 辅助：单设备点位转表格行 ----
+    def _rows(items):
+        rows = []
+        for i, r in enumerate(items, 1):
+            rows.append({
+                "cells": [i, r.get("target", ""), _num_text(r.get("bpa")),
+                          _num_text(r.get("dut")),
+                          _diff_text(r.get("bpa"), r.get("dut"))],
+                "badge": _badge_style(r.get("pass")),
+            })
+        return rows
+
+    headers = ["#", "目标压力 (mmHg)", "BPA 实际 (mmHg)",
+               "DUT 回读 (mmHg)", "|BPA-DUT|", "判定"]
+    fractions = [0.08, 0.17, 0.19, 0.19, 0.19, 0.18]
+
+    # ---- 组装 story ----
+    story = []
+    w, h = A4
+    frame_w = w - 2 * MARGIN_X
+
+    story += [
+        _px("血压计压力传感器 · 多产品批量校准报告", 16, INK, True, TA_LEFT),
+        Spacer(1, 2 * mm),
+        _px(f"报告编号 {report_id} · 生成时间 {_now_str()}", 8.5, MUTED, False, TA_LEFT),
+        HRFlowable(width="100%", thickness=0.8, color=colors.HexColor(GRID),
+                   spaceBefore=3, spaceAfter=5 * mm),
+        _verdict_band(verdict_text, stats, kind, frame_w),
+    ]
+
+    _CN = ["", "一", "二", "三", "四", "五", "六", "七"]
+    sec = [0]
+
+    def _sec(title):
+        sec[0] += 1
+        return _section(f"{_CN[min(sec[0], len(_CN) - 1)]}、{title}")
+
+    # 一、批次信息
+    batch_pairs = [
+        ("设备台数", f"{len(channels)} 台"),
+        ("判定容差", f"{batch_meta.get('tol_mmhg', '-')} mmHg"),
+        ("开始时间", batch_meta.get("start_time", "")),
+        ("结束时间", batch_meta.get("end_time", "")),
+        ("是否含边界验证", "是" if batch_meta.get("do_verify") else "否"),
+        ("报告编号", report_id),
+    ]
+    story += _sec("批次信息")
+    story.append(_meta_table(batch_pairs, frame_w))
+
+    # 二、各设备校准结果
+    story += _sec("各设备校准结果")
+    for idx, ch in enumerate(channels, 1):
+        meta = ch.get("meta") or {}
+        mac = meta.get("mac", "未知")
+        ver = meta.get("dut_ver", "未知")
+        extra = meta.get("dut_extra", "")
+        ver_disp = f"{ver}（{extra}）" if extra else ver
+        port = meta.get("dut_port", "")
+
+        # 设备小标题：1、槽位1  MAC: ...  固件: ...
+        title = f"{idx}、槽位{ch.get('slot', 0) + 1}    MAC: {mac}    固件: {ver_disp}"
+        story.append(_px(title, 11, INK, True, TA_LEFT))
+        story.append(Spacer(1, 2 * mm))
+
+        # 设备附加信息（端口）
+        mini_pairs = [("DUT 端口", port)]
+        story.append(_meta_table(mini_pairs, frame_w))
+        story.append(Spacer(1, 2 * mm))
+
+        # 校准结果表
+        story.append(_px("校准结果", 9.5, INK, True, TA_LEFT))
+        story.append(Spacer(1, 1.5 * mm))
+        story.append(_data_table(headers, _rows(ch.get("results") or []),
+                                 fractions, frame_w))
+        story.append(Spacer(1, 3 * mm))
+
+        # 验证表
+        if batch_meta.get("do_verify") and ch.get("verify"):
+            story.append(_px("边界压力验证（80 / 270 mmHg）", 9.5, INK, True, TA_LEFT))
+            story.append(Spacer(1, 1.5 * mm))
+            story.append(_data_table(headers, _rows(ch.get("verify") or []),
+                                     fractions, frame_w))
+            story.append(Spacer(1, 3 * mm))
+
+        story.append(Spacer(1, 3 * mm))
+
+    # 三、压力波形（共享）
+    if trace:
+        story += _sec("压力波形（BPA 实测）")
+        story.append(_waveform_flowable(trace, frame_w))
+        story.append(_px("曲线为 BPA700 实时采样的气压实测值，横轴为本次校准耗时。",
+                         7.5, MUTED, False, TA_LEFT))
+        story.append(Spacer(1, 2 * mm))
+
+    # 四、备注
+    story += _sec("备注")
+    story.append(_px(
+        "注：标\"未知\"表示设备不支持对应读取命令，不影响校准结果判定。"
+        "本报告由「血压计压力传感器多产品批量校准」自动生成，仅供产线追溯使用。",
+        8, MUTED, False, TA_LEFT))
+
+    spec = {
+        "title": "血压计压力传感器 · 多产品批量校准报告",
+        "subtitle": f"报告编号 {report_id} · 生成时间 {_now_str()}",
+        "verdict_text": verdict_text,
+        "verdict_kind": kind,
+        "stats": stats,
+        "meta_pairs": batch_pairs,
+        "headers": headers,
+        "col_fractions": fractions,
+        "rows": [],
+        "verify_headers": None,
+        "trace": trace or [],
+        "note": "",
+    }
+
+    # 复用单报告的渲染器（story 已在上面手动构建，这里走 build 流程）
+    has_pdf = _render_multi_pdf(path_pdf, story, spec)
+    return {"pdf": path_pdf if has_pdf else "", "final": final}
+
+
+def _render_multi_pdf(path_pdf, story, spec):
+    """多设备报告的渲染入口（与单设备 _render_pdf 解耦，仅复用基础排版）。"""
+    if not _HAS_REPORTLAB:
+        return False
+    _ensure_fonts()
+    try:
+        w, h = A4
+        frame_w = w - 2 * MARGIN_X
+
+        doc = BaseDocTemplate(
+            path_pdf, pagesize=A4,
+            leftMargin=MARGIN_X, rightMargin=MARGIN_X,
+            topMargin=MARGIN_TOP, bottomMargin=MARGIN_BOTTOM,
+            title=spec["title"], author="BPA Auto Calibration",
+        )
+
+        def _on_page(cv, _doc):
+            if cv.getPageNumber() > 1:
+                cv.setFont(_FONT_REG, 8)
+                cv.setFillColor(colors.HexColor(MUTED))
+                cv.drawString(MARGIN_X, h - 12 * mm, spec["subtitle"])
+                cv.setStrokeColor(colors.HexColor(GRID))
+                cv.setLineWidth(0.5)
+                cv.line(MARGIN_X, h - 14 * mm, w - MARGIN_X, h - 14 * mm)
+
+        frame = Frame(MARGIN_X, MARGIN_BOTTOM, frame_w,
+                      h - MARGIN_TOP - MARGIN_BOTTOM, id="body",
+                      leftPadding=0, rightPadding=0,
+                      topPadding=0, bottomPadding=0)
+        doc.addPageTemplates([PageTemplate(id="multi", frames=[frame],
+                                           onPage=_on_page)])
+        doc.build(story, canvasmaker=_NumberedCanvas)
+        return True
+    except Exception:
+        return False
 
 
 def save_semi_report(meta, results):
@@ -505,26 +699,12 @@ def save_semi_report(meta, results):
     _ensure_dir(SEMI_DIR)
     ts = _file_stamp()
     report_id = f"SEMI-{ts}"
-    path_html = os.path.join(SEMI_DIR, f"semi_report_{ts}.html")
-    path_json = os.path.join(SEMI_DIR, f"semi_report_{ts}.json")
-    path_pdf = os.path.join(SEMI_DIR, f"semi_report_{ts}.pdf")
+    path_pdf = _report_pdf_path(SEMI_DIR, meta.get("mac"), ts)
 
     all_pass = all(bool(r.get("pass")) for r in results) if results else False
     final = "PASS" if all_pass else "FAIL"
     kind = "PASS" if all_pass else "FAIL"
-    verdict_html = ('<span class="verdict-ok">PASS · 全部通过</span>'
-                    if all_pass else
-                    '<span class="verdict-fail">FAIL · 存在超差或异常</span>')
     verdict_text = "PASS · 全部通过" if all_pass else "FAIL · 存在超差或异常"
-
-    json_data = {
-        "type": "semi",
-        "report_id": report_id,
-        "meta": meta,
-        "results": results,
-        "final": final,
-    }
-    _write_json(path_json, json_data)
 
     dut_extra = meta.get("dut_extra", "")
     dut_ver_display = f"{meta.get('dut_ver', '未知')}"
@@ -539,32 +719,6 @@ def save_semi_report(meta, results):
         ("判定容差", f"{meta.get('tol', '-')} mmHg"),
         ("报告编号", report_id),
     ]
-    meta_rows = "".join(
-        f"<tr><td class='k' align='center' valign='middle'>{escape(k)}</td>"
-        f"<td align='center' valign='middle'>{escape(str(v))}</td></tr>"
-        for k, v in meta_pairs
-    )
-
-    # 生成多点表格
-    def _semi_rows(items):
-        out = []
-        for i, r in enumerate(items, 1):
-            dut = r.get("dut")
-            diff = r.get("diff")
-            dut_s = f"{dut:.2f}" if isinstance(dut, (int, float)) else "ERR"
-            diff_s = f"{diff:.2f}" if isinstance(diff, (int, float)) else "-"
-            out.append(
-                f'<tr><td align="center" valign="middle">第 {i} 次</td>'
-                f'<td align="center" valign="middle">{escape(str(r.get("target", "")))}</td>'
-                f'<td align="center" valign="middle">{dut_s}</td>'
-                f'<td align="center" valign="middle">{diff_s}</td>'
-                f'<td align="center" valign="middle">{_badge(r.get("pass"))}</td></tr>'
-            )
-        if not out:
-            return ('<tr><td colspan="5" align="center" valign="middle" '
-                    'style="color:#AEAEB2;">无</td></tr>')
-        return "".join(out)
-
     def _semi_pdf_rows(items):
         rows = []
         for i, r in enumerate(items, 1):
@@ -577,30 +731,6 @@ def save_semi_report(meta, results):
                 "badge": _badge_style(r.get("pass")),
             })
         return rows
-
-    html = f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8">
-<title>半自动化校准报告 {ts}</title>{_CSS}</head><body>
-<h1>血压计压力传感器 · 半自动化校准报告</h1>
-<div class="sub">报告编号：{report_id} · 生成时间：{_now_str()} · 文件：{os.path.basename(path_html)}</div>
-
-<h3>一、设备详情</h3>
-<table class="kv">{meta_rows}</table>
-
-<h3>二、校准结果</h3>
-<table>
-  <thead><tr><th>校准次数</th><th>目标压力 (mmHg)</th><th>DUT 回读 (mmHg)</th><th>偏差</th><th>判定</th></tr></thead>
-  <tbody>{_semi_rows(results)}</tbody>
-</table>
-
-<hr>
-<h3>三、最终结论</h3>
-<p>{verdict_html}</p>
-<p style="color:#92400E;font-size:12px;">注：标"未知"表示设备不支持对应读取命令，不影响校准结果判定。</p>
-<p style="color:#6E6E73;font-size:12px;">本报告由「血压计压力传感器半自动化校准」自动生成，仅供产线追溯使用。</p>
-</body></html>
-"""
-    _write_html(path_html, html)
 
     passed = sum(1 for r in results if r.get("pass") is True)
     failed = sum(1 for r in results if r.get("pass") is False)
@@ -622,8 +752,7 @@ def save_semi_report(meta, results):
     }
     has_pdf = _render_pdf(path_pdf, spec)
 
-    return {"html": path_html, "json": path_json,
-            "pdf": path_pdf if has_pdf else "", "final": final}
+    return {"pdf": path_pdf if has_pdf else "", "final": final}
 
 
 def open_report_dir(kind="auto"):
