@@ -140,23 +140,23 @@ build.bat all      :: 单文件 + 目录版 + 安装包（默认）
 
 ## 一键提交并推送（push.bat）
 
-脚本会同时推送到两个仓库：
+脚本会同时推送到两个仓库（均走 SSH）：
 
-- GitHub：`https://github.com/lxxvah/bpa_auto_calib.git`（remote 名 `origin`）
-- Gitee ：`https://gitee.com/lxxvah/bpa_auto_calib.git`（remote 名 `gitee`）
+- GitHub ：`git@github.com:lxxvah/bpa_auto_calib.git`（remote 名 `origin`）
+- GitCode：`git@gitcode.com:lxxvah/bpa_auto_calib.git`（remote 名 `gitcode`）
 
-首次运行会自动 `git remote add origin` / `git remote add gitee`；两个仓库都会先做连通性预检，任一失败不影响另一个，最终汇总结果。
+首次运行会自动 `git remote add origin` / `git remote add gitcode`；两个仓库都会先做连通性预检，任一失败不影响另一个，最终汇总结果。SSH 需提前配置好密钥（`~/.ssh/id_ed25519`）并在 GitHub、GitCode 分别添加公钥，可用 `ssh -T git@github.com`、`ssh -T git@gitcode.com` 自检。
 
 ```bat
 push.bat                         :: 自动识别改动、生成更新点、提交并推送两个仓库
 push.bat "fix: 修复泄压逻辑"      :: 使用自定义标题
 push.bat --dry                   :: 只预览生成的更新点，不提交、不推送
+push.bat -nogitcode              :: 只推 GitHub，跳过 GitCode
 push.bat -url ^<地址^>            :: 临时更换 GitHub 仓库地址
-push.bat -url2 ^<地址^>           :: 临时更换 Gitee 仓库地址
-push.bat -proxy ^<代理地址^>      :: 本次走代理，例如 http://127.0.0.1:7890
+push.bat -url2 ^<地址^>           :: 临时更换 GitCode 仓库地址
 ```
 
-脚本流程：**双仓库预检 → 暂存 → 生成更新点并提交（无改动则跳过，直接推送已有提交）→ 依次推送 GitHub、Gitee**。
+脚本流程：**双仓库预检 → 暂存 → 生成更新点并提交（无改动则跳过，直接推送已有提交）→ 依次推送 GitHub、GitCode**。
 
 自动生成的提交说明示例：
 
@@ -174,16 +174,16 @@ chore: 自动更新 2026-12-25 11:08
 
 | 报错 | 原因 | 处理 |
 | --- | --- | --- |
-| `Repository not found` | 公开仓库该提示多为**用户名/仓库名与实际不一致**；私有仓库未登录也会返回同一提示 | 到 GitHub 仓库页复制 HTTPS 地址，用 `push.bat -url <地址>` 推送；私有仓库需先配置 PAT 或 Git Credential Manager |
-| `Could not connect to github.com:443` / `timed out` | 网络无法直连 GitHub | 用 `push.bat -proxy http://127.0.0.1:7890`，或一次性配置 `git config --global http.proxy http://127.0.0.1:7890` |
+| `Permission denied (publickey)` | 本机 SSH 公钥未添加到对应平台 | 复制 `~/.ssh/id_ed25519.pub` 内容，分别添加到 GitHub（Settings → SSH keys）与 GitCode（设置 → SSH 公钥） |
+| `Auth error: 404 not found` / `Could not read from remote repository` | 仓库地址中的用户名/仓库名与该平台账号不一致 | 用 `push.bat -url <地址>` / `push.bat -url2 <地址>` 临时更正，或 `git remote set-url` 永久修改 |
+| `Bad configuration option: \357\273\277host` | `~/.ssh/config` 带 UTF-8 BOM，OpenSSH 无法解析 | 用无 BOM 的 UTF-8 重写该文件（PowerShell：`[System.IO.File]::WriteAllText(路径, 内容, (New-Object System.Text.UTF8Encoding($false)))`） |
 | `invalid path 'nul'` | 目录里存在名为 `nul` 的非法文件 | 执行 `del "\\?\<项目路径>\nul"` 后重试 |
-| Gitee 提示 `Incorrect username or password (access token)` | Gitee 凭据过期或密码登录已不可用 | 在「Windows 凭据管理器」删除 `gitee.com` 条目，重新运行并输入账号 + 私人令牌（Gitee 设置 → 私人令牌） |
 
 说明：
 
 - 改动按模块归纳（界面交互 / 校准引擎 / 设备通信 / 报告生成 / 配置 / 测试 / 工具 / 文档截图等）
 - 远程有新提交导致推送被拒时，会自动 `git pull --rebase` 后重试；冲突需手动解决
-- 首次推送需要 GitHub 登录凭据（推荐安装 Git Credential Manager，或使用 Personal Access Token）
+- 预检使用 `ssh -o BatchMode=yes`，密钥未配置时会快速失败并提示，不会卡在交互输入
 
 ## 版本管理
 

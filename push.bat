@@ -4,8 +4,8 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 title BPA700 自动推送
 
-set "REPO_URL=https://github.com/lxxvah/bpa_auto_calib.git"
-set "REPO_URL2=https://gitee.com/lxxvah/bpa_auto_calib.git"
+set "REPO_URL=git@github.com:lxxvah/bpa_auto_calib.git"
+set "REPO_URL2=git@gitcode.com:lxxvah/bpa_auto_calib.git"
 set "BRANCH=main"
 set "DRY=0"
 set "SUBJECT="
@@ -19,6 +19,11 @@ if /i "%~1"=="--dry" (
     shift
     goto :parse_args
 )
+if /i "%~1"=="-nogitcode" (
+    set "SKIP2=1"
+    shift
+    goto :parse_args
+)
 if /i "%~1"=="-url" (
     set "REPO_URL=%~2"
     shift
@@ -28,11 +33,6 @@ if /i "%~1"=="-url" (
 if /i "%~1"=="-url2" (
     set "REPO_URL2=%~2"
     shift
-    shift
-    goto :parse_args
-)
-if /i "%~1"=="-nogitee" (
-    set "SKIP2=1"
     shift
     goto :parse_args
 )
@@ -54,18 +54,18 @@ goto :parse_args
 
 :args_done
 echo ===================================================
-echo        BPA700 自动推送工具（双仓库：GitHub + Gitee）
+echo        BPA700 自动推送工具（GitHub + GitCode）
 echo ===================================================
 echo   GitHub：%REPO_URL%
-echo   Gitee ：%REPO_URL2%
+echo   GitCode：%REPO_URL2%
 echo   分支　：%BRANCH%
 echo   用法　：push.bat                       自动识别改动并生成更新点
 echo           push.bat "提交说明"             使用自定义标题
 echo           push.bat --dry                  只预览更新点，不提交不推送
+echo           push.bat -nogitcode             只推 GitHub，跳过 GitCode
 echo           push.bat -url ^<地址^>           临时更换 GitHub 仓库地址
-echo           push.bat -url2 ^<地址^>          临时更换 Gitee 仓库地址
-echo           push.bat -proxy ^<代理^>         临时使用代理（如 http://127.0.0.1:7890）
-echo           push.bat -nogitee                只推 GitHub，跳过 Gitee
+echo           push.bat -url2 ^<地址^>          临时更换 GitCode 仓库地址
+echo           push.bat -proxy ^<代理^>         仅对 HTTPS 地址生效（SSH 走 ~/.ssh/config）
 echo.
 
 where git >nul 2>&1
@@ -80,7 +80,7 @@ if not exist ".git" (
 )
 
 call :ensure_remote origin %REPO_URL%
-call :ensure_remote gitee %REPO_URL2%
+call :ensure_remote gitcode %REPO_URL2%
 
 set "CURBR="
 for /f "delims=" %%b in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "CURBR=%%b"
@@ -103,11 +103,7 @@ if errorlevel 1 (
 if defined PROXY (
     set "HTTP_PROXY=%PROXY%"
     set "HTTPS_PROXY=%PROXY%"
-    set "ALL_PROXY=%PROXY%"
-    echo [信息] 本次使用代理：%PROXY%
-) else (
-    for /f "delims=" %%p in ('git config --get http.proxy 2^>nul') do set "PROXY_CFG=%%p"
-    if defined PROXY_CFG echo [信息] 检测到 Git 代理配置：!PROXY_CFG!
+    echo [信息] 本次使用代理：%PROXY%（仅影响 HTTPS 地址）
 )
 
 echo [1/4] 预检远程仓库...
@@ -115,14 +111,19 @@ set "LS1=%TEMP%\bpa_ls1_%RANDOM%.txt"
 set "LS2=%TEMP%\bpa_ls2_%RANDOM%.txt"
 set "OK1=1"
 set "OK2=1"
+set "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10"
+
 git ls-remote --heads %REPO_URL% >"%LS1%" 2>&1
 if errorlevel 1 set "OK1=0"
-git ls-remote --heads %REPO_URL2% >"%LS2%" 2>&1
-if errorlevel 1 set "OK2=0"
+
 if "%SKIP2%"=="1" (
     set "OK2=0"
-    echo       [跳过] 指定了 -nogitee，不推送 Gitee。
+    echo       [跳过] 指定了 -nogitcode，不推送 GitCode。
+) else (
+    git ls-remote --heads %REPO_URL2% >"%LS2%" 2>&1
+    if errorlevel 1 set "OK2=0"
 )
+
 if "%OK1%"=="0" (
     echo       GitHub 预检未通过：
     chcp 65001 >nul
@@ -130,7 +131,7 @@ if "%OK1%"=="0" (
     chcp 936 >nul
 )
 if "%OK2%"=="0" if not "%SKIP2%"=="1" (
-    echo       Gitee 预检未通过：
+    echo       GitCode 预检未通过：
     chcp 65001 >nul
     type "%LS2%"
     chcp 936 >nul
@@ -139,7 +140,7 @@ del /q "%LS1%" >nul 2>&1
 del /q "%LS2%" >nul 2>&1
 if "%OK1%%OK2%"=="00" goto :precheck_failed
 if "%OK1%"=="1" echo       GitHub 连接正常。
-if "%OK2%"=="1" echo       Gitee 连接正常。
+if "%OK2%"=="1" echo       GitCode 连接正常。
 
 echo [2/4] 扫描改动...
 git add -A
@@ -211,10 +212,10 @@ if "%OK1%"=="1" (
     set "FAILED=1"
 )
 if "%OK2%"=="1" (
-    call :push_one gitee Gitee
+    call :push_one gitcode GitCode
     if errorlevel 1 (set "FAILED=1") else (set /a PUSHED+=1)
 ) else (
-    echo       [跳过] Gitee 预检未通过。
+    if "%SKIP2%"=="0" echo       [跳过] GitCode 预检未通过。
     set "FAILED=1"
 )
 
@@ -222,14 +223,14 @@ set "HASH="
 for /f "delims=" %%h in ('git rev-parse --short HEAD') do set "HASH=%%h"
 echo.
 if "%PUSHED%"=="0" (
-    echo [错误] 两个仓库都没有推送成功，请根据上方返回信息排查。
+    echo [错误] 没有仓库推送成功，请根据上方返回信息排查。
     goto :fail
 )
 if "%FAILED%"=="1" (
     echo [部分完成] 成功推送 !PUSHED! 个仓库，提交 !HASH!；失败的仓库见上方提示。
     goto :cleanup
 )
-echo [完成] 已推送到 GitHub 与 Gitee（%BRANCH%），提交 !HASH!
+echo [完成] 已推送到 GitHub 与 GitCode（%BRANCH%），提交 !HASH!
 goto :cleanup
 
 :ensure_remote
@@ -286,18 +287,12 @@ exit /b 0
 
 :precheck_failed
 echo.
-echo [提示] GitHub / Gitee 均无法访问或地址有误：
-echo        - 确认地址：GitHub 为 https://github.com/lxxvah/bpa_auto_calib.git
-echo                    Gitee  为 https://gitee.com/lxxvah/bpa_auto_calib.git
-echo        - Repository not found：地址不对，或私有仓库未登录
-echo        - Could not connect / timed out：网络问题，可用 push.bat -proxy ^<代理^>
-echo        - 若提示 Authentication failed / Incorrect username or password：
-echo          · 清理旧凭据后重试：printf "protocol=https
-host=gitee.com
-
-" ^| git credential reject
-echo          · Gitee 密码请使用「私人令牌」，不要使用登录密码
-echo          · 或改用 SSH：git remote set-url gitee git@gitee.com:lxxvah/bpa_auto_calib.git
+echo [提示] 远程预检未通过，常见原因：
+echo        - SSH 连接失败：先在本机验证 ssh -T git@github.com / ssh -T git@gitcode.com
+echo        - 提示 Could not read from remote repository：仓库地址或账号权限不对
+echo        - 地址写错：GitHub 为 git@github.com:lxxvah/bpa_auto_calib.git
+echo                     GitCode 为 git@gitcode.com:lxxvah/bpa_auto_calib.git
+echo        - 可临时更换地址：push.bat -url ^<地址^>  或  push.bat -url2 ^<地址^>
 goto :fail
 
 :cleanup
