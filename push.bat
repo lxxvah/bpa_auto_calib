@@ -10,6 +10,7 @@ set "BRANCH=main"
 set "DRY=0"
 set "SUBJECT="
 set "PROXY="
+set "SKIP2=0"
 
 :parse_args
 if "%~1"=="" goto :args_done
@@ -27,6 +28,11 @@ if /i "%~1"=="-url" (
 if /i "%~1"=="-url2" (
     set "REPO_URL2=%~2"
     shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="-nogitee" (
+    set "SKIP2=1"
     shift
     goto :parse_args
 )
@@ -59,6 +65,7 @@ echo           push.bat --dry                  只预览更新点，不提交不推送
 echo           push.bat -url ^<地址^>           临时更换 GitHub 仓库地址
 echo           push.bat -url2 ^<地址^>          临时更换 Gitee 仓库地址
 echo           push.bat -proxy ^<代理^>         临时使用代理（如 http://127.0.0.1:7890）
+echo           push.bat -nogitee                只推 GitHub，跳过 Gitee
 echo.
 
 where git >nul 2>&1
@@ -112,13 +119,17 @@ git ls-remote --heads %REPO_URL% >"%LS1%" 2>&1
 if errorlevel 1 set "OK1=0"
 git ls-remote --heads %REPO_URL2% >"%LS2%" 2>&1
 if errorlevel 1 set "OK2=0"
+if "%SKIP2%"=="1" (
+    set "OK2=0"
+    echo       [跳过] 指定了 -nogitee，不推送 Gitee。
+)
 if "%OK1%"=="0" (
     echo       GitHub 预检未通过：
     chcp 65001 >nul
     type "%LS1%"
     chcp 936 >nul
 )
-if "%OK2%"=="0" (
+if "%OK2%"=="0" if not "%SKIP2%"=="1" (
     echo       Gitee 预检未通过：
     chcp 65001 >nul
     type "%LS2%"
