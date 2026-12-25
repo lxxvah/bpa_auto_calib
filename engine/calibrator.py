@@ -50,6 +50,12 @@ class Calibrator:
         self.precheck_tol = float(self.cfg["dut"].get("dut_precheck_tol", 5.0))
         # ★ 0x66 下发后到复读之间的等待
         self.calib_delay = float(self.cfg["dut"].get("dut_calib_delay", 0.4))
+        # ★ 0x66 下发后等待 ACK 的超时；ACK DATA=00 表示接受，非 0 表示固件拒绝
+        self.calib_ack_timeout = float(self.cfg["dut"].get("dut_calib_ack_timeout", 0.8))
+        # ★ 部分固件标定后必须停止/重启传感器(0x67->0x65)新参数才生效（默认开启）
+        self.calib_restart_sensor = bool(self.cfg["dut"].get("dut_calib_restart_sensor", True))
+        # ★ 是否在0mmHg时先发零点参考标定（由UI复选框控制）
+        self.do_zero_cal = False
 
     def _u(self, *msg):
         self.ui_q.put(msg)
@@ -213,9 +219,29 @@ class Calibrator:
                         break
                     continue
 
-                # ② 下发校准
+                # ② 下发校准，等待 ACK（DATA=00 表示接受）
                 self.dut.clear_rx()
                 self.dut.write(calib_cmd_bytes)
+                ack = self.dut.wait_frame(0x07, self.calib_ctrl,
+                                          timeout=self.calib_ack_timeout,
+                                          abort_evt=self.abort)
+                if ack is None:
+                    self._u("progress", "  ⚠ 0x66 标定 ACK 超时（设备未回应）")
+                else:
+                    ack_data = ack.get("data", b"")
+                    ack_hex = ack_data.hex(" ").upper()
+                    if ack_data == b"\x00":
+                        self._u("progress", "  ✅ 0x66 标定已写入（ACK=00）")
+                    else:
+                        self._u("progress",
+                                f"  ❌ 0x66 标定被设备拒绝（ACK DATA={ack_hex}）")
+
+                # 可选：重启传感器让新标定参数生效
+                if self.calib_restart_sensor:
+                    self._stop_dut_sensor(stop_cmd)
+                    if not self._sleep(self.calib_delay):
+                        break
+
                 if not self._sleep(self.calib_delay):
                     break
 
@@ -294,6 +320,36 @@ class Calibrator:
                     self._u("progress",
                             f"❌ BPA 未能归零（{p_zero:.1f} mmHg），已中止本次自动校准")
                     return
+
+                # ★ 零点标定：固件需要"0mmHg + 目标mmHg"两个参考点来计算映射
+                # 由UI复选框控制，勾选后才执行
+                # 固件要求：必须先启动传感器(0x65)才能接受0x66标定，否则返回DATA=FF
+                if self.do_zero_cal and not self.abort.is_set():
+                    self._u("progress", "▶ 发送 0 mmHg 零点标定参考...")
+                    zero_cmd = P.pkt_pack(self.calib_func, self.calib_ctrl, b"\x00\x00")
+                    if zero_cmd:
+                        try:
+                            # 先启动传感器（手动测试证实：0x65 必须在 0x66 之前）
+                            self._u("progress", "  ⏳ 启动压力传感器后再标定零点...")
+                            self.dut.write(bytes.fromhex(self.cfg["dut"]["start_cmd"]))
+                            self._sleep(0.5)
+
+                            self.dut.clear_rx()
+                            self.dut.write(zero_cmd)
+                            ack = self.dut.wait_frame(0x07, self.calib_ctrl,
+                                                      timeout=self.calib_ack_timeout,
+                                                      abort_evt=self.abort)
+                            if ack and ack.get("data", b"") == b"\x00":
+                                self._u("progress", "  ✅ 零点标定已写入（ACK=00）")
+                            elif ack is None:
+                                self._u("progress", "  ⚠ 零点标定 ACK 超时")
+                            else:
+                                self._u("progress", f"  ❌ 零点标定被拒绝（DATA={ack.get('data',b'').hex(' ').upper()}）")
+                        except Exception as e:
+                            self._u("progress", f"  ❌ 零点标定发送异常: {e}")
+                        # 标定完停掉传感器，让后续校准点重新启动
+                        self._stop_dut_sensor(self.cfg["dut"]["stop_cmd"])
+                        self._sleep(0.5)
 
             for i, p in enumerate(points, 1):
                 if self.abort.is_set():

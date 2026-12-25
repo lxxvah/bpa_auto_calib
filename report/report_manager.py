@@ -23,15 +23,24 @@ except Exception:  # 打包环境缺依赖时不阻塞 HTML/JSON 报告
     _HAS_REPORTLAB = False
 
 
-def _report_root():
-    """报告写到用户数据目录，避免安装到 Program Files 后无写权限。"""
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "BPA_AutoCalibration", "reports")
+from report import report_paths
 
 
-REPORT_ROOT = _report_root()
-AUTO_DIR = os.path.join(REPORT_ROOT, "auto")
-SEMI_DIR = os.path.join(REPORT_ROOT, "semi")
+# 报告目录统一由 report_paths 提供（文档\BPA700测试报告\<功能>\<日期>）；
+# 这三个变量仅为测试/特殊场景提供目录覆盖，默认 None 表示按功能+日期取目录。
+AUTO_DIR = None
+SEMI_DIR = None
+MULTI_DIR = None
+
+
+def _folder(kind):
+    """取某功能的报告目录；测试可通过覆盖 AUTO_DIR/SEMI_DIR/MULTI_DIR 重定向。"""
+    override = {"auto": AUTO_DIR, "semi": SEMI_DIR,
+                "multi": MULTI_DIR or AUTO_DIR}.get(kind)
+    if override:
+        os.makedirs(override, exist_ok=True)
+        return override
+    return report_paths.dir_for(kind)
 
 # ---------- 配色（产线简洁：白底 + 深灰文字 + 绿/红强调色） ----------
 INK = "#1D1D1F"
@@ -417,10 +426,10 @@ def _num_text(value):
 
 
 def save_auto_report(meta, results, verify_results, abort_flag=False, trace=None):
-    _ensure_dir(AUTO_DIR)
+    folder = _folder("auto")
     ts = _file_stamp()
     report_id = f"AUTO-{ts}"
-    path_pdf = _report_pdf_path(AUTO_DIR, meta.get("mac"), ts)
+    path_pdf = _report_pdf_path(folder, meta.get("mac"), ts)
 
     all_points = list(results) + list(verify_results or [])
     if abort_flag:
@@ -506,10 +515,10 @@ def save_multi_report(batch_meta, channels, trace=None, abort_flag=False):
     # 否则样式会固化成 Helvetica，中文渲染乱码。
     if _HAS_REPORTLAB:
         _ensure_fonts()
-    _ensure_dir(AUTO_DIR)
+    folder = _folder("multi")
     ts = _file_stamp()
     report_id = f"MULTI-{ts}"
-    path_pdf = os.path.join(AUTO_DIR, f"血压计批量校准_{ts}.pdf")
+    path_pdf = os.path.join(folder, f"血压计批量校准_{ts}.pdf")
 
     # ---- 总判定：所有设备所有点位都 pass 才 PASS ----
     all_points = []
@@ -696,10 +705,10 @@ def _render_multi_pdf(path_pdf, story, spec):
 
 def save_semi_report(meta, results):
     """results 是一个列表：[{"target":100, "dut":100.1, "diff":0.1, "pass":True}, ...]"""
-    _ensure_dir(SEMI_DIR)
+    folder = _folder("semi")
     ts = _file_stamp()
     report_id = f"SEMI-{ts}"
-    path_pdf = _report_pdf_path(SEMI_DIR, meta.get("mac"), ts)
+    path_pdf = _report_pdf_path(folder, meta.get("mac"), ts)
 
     all_pass = all(bool(r.get("pass")) for r in results) if results else False
     final = "PASS" if all_pass else "FAIL"
@@ -756,10 +765,14 @@ def save_semi_report(meta, results):
 
 
 def open_report_dir(kind="auto"):
-    d = AUTO_DIR if kind == "auto" else SEMI_DIR
-    _ensure_dir(d)
-    try:
-        os.startfile(d)
-    except Exception:
-        pass
-    return d
+    """打开对应功能的报告目录（当天日期目录，有覆盖目录时优先覆盖）。"""
+    override = {"auto": AUTO_DIR, "semi": SEMI_DIR,
+                "multi": MULTI_DIR or AUTO_DIR}.get(kind)
+    if override:
+        d = _folder(kind)
+        try:
+            os.startfile(d)
+        except Exception:
+            pass
+        return d
+    return report_paths.open_dir(kind)

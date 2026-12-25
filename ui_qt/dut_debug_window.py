@@ -1,7 +1,7 @@
 # ui_qt/dut_debug_window.py
 import queue
 import threading
-from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QLineEdit, QPushButton, QTextEdit, QFrame,
                                QTabWidget, QGridLayout, QSizePolicy)
 from PySide6.QtCore import QTimer, Qt
@@ -50,20 +50,18 @@ CMD_NAMES = {
 }
 
 
-class DutDebugWindow(QMainWindow):
-    def __init__(self, dut_service=None):
+class DutDebugWindow(QWidget):
+    def __init__(self, dut_service=None, on_full_rescan=None):
         super().__init__()
         self.dut = dut_service if dut_service is not None else DutService()
+        self.on_full_rescan = on_full_rescan
         self._owns_dut = dut_service is None
         self.ui_q = queue.Queue()
         self._is_connected = False
         self._identity = {"mac": "未知", "dut_ver": "未知", "dut_extra": ""}
         self._identity_requested = False
 
-        self.setWindowTitle("产测综合控制台")
-        self.resize(880, 760)
         self.setStyleSheet("""
-            QMainWindow { background-color: #F5F5F7; }
             QLabel { font-family: 'Microsoft YaHei'; font-size: 13px; color: #1D1D1F; }
             QLineEdit {
                 background-color: #FFFFFF; border: 1px solid #E5E5EA;
@@ -95,9 +93,7 @@ class DutDebugWindow(QMainWindow):
         self.ui_q.put(("dut_state", connected, port))
 
     def _setup_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        lay = QVBoxLayout(central)
+        lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 20, 20, 20)
         lay.setSpacing(15)
 
@@ -131,6 +127,13 @@ class DutDebugWindow(QMainWindow):
         self.btn_connect.setCursor(Qt.PointingHandCursor)
         self.btn_connect.clicked.connect(self._auto_connect)
         conn_lay.addWidget(self.btn_connect)
+
+        self.btn_rescan_all = QPushButton("全量重扫")
+        self.btn_rescan_all.setStyleSheet("font-size: 12px; padding: 6px 10px; background-color: #F2F2F7; color: #1D1D1F; border-radius: 6px; font-weight: bold; border: none;")
+        self.btn_rescan_all.setCursor(Qt.PointingHandCursor)
+        self.btn_rescan_all.setToolTip("清除非产测端口记录并重新扫描全部串口")
+        self.btn_rescan_all.clicked.connect(self._on_full_rescan_clicked)
+        conn_lay.addWidget(self.btn_rescan_all)
 
         self.btn_exit = QPushButton("退出产测")
         self.btn_exit.setStyleSheet("font-size: 13px; padding: 6px 16px; background-color: #FF3B30; color: white; border-radius: 6px; font-weight: bold; border: none;")
@@ -406,10 +409,16 @@ class DutDebugWindow(QMainWindow):
         self.btn_exit.setEnabled(True)
 
         # 连接后自动读取 MAC / 版本（同一连接周期只发一次）
-        if not self._identity_requested:
-            self._identity_requested = True
-            QTimer.singleShot(300, lambda: self._send_quick("EF020790976CFE"))
-            QTimer.singleShot(900, lambda: self._send_quick("EF0205721645FE"))
+        # 仅在本页可见时触发，避免隐藏页面在后台抢占共享串口
+        if self.isVisible():
+            self._schedule_identity_reads()
+
+    def _schedule_identity_reads(self):
+        if self._identity_requested:
+            return
+        self._identity_requested = True
+        QTimer.singleShot(300, lambda: self._send_quick("EF020790976CFE"))
+        QTimer.singleShot(900, lambda: self._send_quick("EF0205721645FE"))
 
     def _update_ui_disconnected(self):
         self._is_connected = False
@@ -534,6 +543,12 @@ class DutDebugWindow(QMainWindow):
             self._send_quick(pkt.hex())
         except Exception as e:
             self._log(f"袖带参数无效: {e}", "#FF3B30")
+
+    def _on_full_rescan_clicked(self):
+        if callable(self.on_full_rescan):
+            self.on_full_rescan()
+        self._log("已清空非产测端口记录，开始全量重扫", "#0071E3")
+        self._auto_connect()
 
     def _auto_connect(self):
         if self.dut.ser:
@@ -719,7 +734,19 @@ class DutDebugWindow(QMainWindow):
         for t, c in lines:
             self._log(f"  └─ {t}", c)
 
-    def closeEvent(self, event):
+    def is_busy(self):
+        """扫描进行中时禁止切换页面。"""
+        return self._scan_timeout.isActive()
+
+    def refresh_on_show(self):
+        """切回本页时同步连接状态并按需触发身份读取。"""
+        if self.dut.ser:
+            self._update_ui_connected(self.dut.port)
+            self._schedule_identity_reads()
+        else:
+            self._update_ui_disconnected()
+
+    def shutdown(self):
         self.timer.stop()
         self._scan_timeout.stop()
         try:
@@ -733,4 +760,3 @@ class DutDebugWindow(QMainWindow):
         if self._owns_dut:
             try: self.dut.close()
             except Exception: pass
-        event.accept()

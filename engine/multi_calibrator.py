@@ -75,9 +75,26 @@ class MultiCalibrator(Calibrator):
                         break
                     continue
 
-                # ② 下发校准
+                # ② 下发校准，等待 ACK（DATA=00 表示接受）
                 ch.srv.clear_rx()
                 ch.srv.write(calib_cmd_bytes)
+                ack = ch.srv.wait_frame(0x07, self.calib_ctrl,
+                                        timeout=self.calib_ack_timeout,
+                                        abort_evt=self.abort)
+                if ack is None:
+                    self._clog(ch, "  ⚠ 0x66 标定 ACK 超时（设备未回应）")
+                else:
+                    ack_data = ack.get("data", b"")
+                    if ack_data == b"\x00":
+                        self._clog(ch, "  ✅ 0x66 标定已写入（ACK=00）")
+                    else:
+                        self._clog(ch, f"  ❌ 0x66 标定被设备拒绝（ACK DATA={ack_data.hex(' ').upper()}）")
+
+                if self.calib_restart_sensor:
+                    self._stop_dut_sensor(ch.srv, stop_cmd)
+                    if not self._sleep(self.calib_delay):
+                        break
+
                 if not self._sleep(self.calib_delay):
                     break
 
@@ -252,6 +269,35 @@ class MultiCalibrator(Calibrator):
                     self._u("progress",
                             f"❌ BPA 未能归零（{p_zero:.1f} mmHg），已中止本次批量校准")
                     return
+
+                # ★ 零点标定：固件需要"0mmHg + 目标mmHg"两个参考点来计算映射
+                # 由UI复选框控制，勾选后才执行
+                # 固件要求：必须先启动传感器(0x65)才能接受0x66标定，否则返回DATA=FF
+                if self.do_zero_cal and not self.abort.is_set():
+                    self._u("progress", "▶ 发送 0 mmHg 零点标定参考（所有通道并发）...")
+                    zero_cmd_bytes = P.pkt_pack(self.calib_func, self.calib_ctrl, b"\x00\x00")
+                    if zero_cmd_bytes:
+                        for ch in self._live_channels():
+                            try:
+                                # 先启动传感器（0x65），固件要求 0x66 必须在 0x65 之后
+                                ch.srv.write(bytes.fromhex(self.cfg["dut"]["start_cmd"]))
+                                self._sleep(0.5)
+                                ch.srv.clear_rx()
+                                ch.srv.write(zero_cmd_bytes)
+                                ack = ch.srv.wait_frame(0x07, self.calib_ctrl,
+                                                        timeout=self.calib_ack_timeout,
+                                                        abort_evt=self.abort)
+                                if ack and ack.get("data", b"") == b"\x00":
+                                    self._clog(ch, "  ✅ 零点标定已写入（ACK=00）")
+                                elif ack is None:
+                                    self._clog(ch, "  ⚠ 零点标定 ACK 超时")
+                                else:
+                                    self._clog(ch, f"  ❌ 零点标定被拒绝（DATA={ack.get('data',b'').hex(' ').upper()}）")
+                            except Exception as e:
+                                self._clog(ch, f"  ❌ 零点标定发送异常: {e}")
+                            # 标定完停掉传感器
+                            self._stop_dut_sensor(ch.srv, self.cfg["dut"]["stop_cmd"])
+                            self._sleep(0.5)
 
             for i, p in enumerate(points, 1):
                 if self.abort.is_set():

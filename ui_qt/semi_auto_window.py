@@ -1,7 +1,7 @@
 # ui_qt/semi_auto_window.py
 import time
 import threading
-from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QLineEdit, QPushButton, QTextEdit, QFrame,
                                QGridLayout, QTableWidget, QTableWidgetItem,
                                QHeaderView, QAbstractItemView, QSizePolicy)
@@ -77,15 +77,30 @@ class CalibWorker(QThread):
                         time.sleep(0.3)
                     continue
 
-                # ② 下发校准
+                # ② 下发校准，等待 ACK（DATA=00 表示接受）
+                calib_ctrl = int(self.cfg.get("calib_ctrl", 0x66))
                 pkt = P.pkt_pack(int(self.cfg.get("calib_func", 7)),
-                                 int(self.cfg.get("calib_ctrl", 0x66)),
-                                 P.mmhg_to_le_bytes(self.target))
+                                 calib_ctrl, P.mmhg_to_le_bytes(self.target))
                 self.dut.clear_rx()
                 self.dut.write(pkt)
-                time.sleep(self.calib_delay)
+                ack = self.dut.wait_frame(0x07, calib_ctrl, timeout=0.8)
+                if ack is None:
+                    self.sig_log.emit("  ⚠ 0x66 标定 ACK 超时（设备未回应）", "#FF9500")
+                else:
+                    ack_data = ack.get("data", b"")
+                    if ack_data == b"\x00":
+                        self.sig_log.emit("  ✅ 0x66 标定已写入（ACK=00），重启传感器加载新系数...", "#34C759")
+                    else:
+                        self.sig_log.emit(f"  ❌ 0x66 标定被设备拒绝（ACK DATA={ack_data.hex(' ').upper()}）", "#FF3B30")
 
-                # ③ 校准后复读，只接受有效帧
+                # ★ 关键：标定后必须停止(0x67)再启动(0x65)，新系数才生效
+                try:
+                    self.dut.write(bytes.fromhex(self.cfg["stop_cmd"]))
+                except Exception:
+                    pass
+                time.sleep(0.5)
+
+                # ③ 校准后复读（内部会重新发 0x65 启动传感器），只接受有效帧
                 dut_reply, skipped2 = self.dut.read_pressure(
                     start_cmd, read_func, read_ctrl, timeout=3.0, retries=1)
                 for val, data_hex in skipped2:
@@ -125,14 +140,16 @@ class CalibWorker(QThread):
             self.sig_finish.emit("异常", "#FF3B30", None, None)
 
 
-class SemiAutoWindow(QMainWindow):
+class SemiAutoWindow(QWidget):
     sig_connect_status = Signal(bool, str)
     sig_log = Signal(str, str)
     sig_identity = Signal(object)
 
-    def __init__(self, dut_service, tol_mmhg=0.9, dut_cfg=None, identity=None):
+    def __init__(self, dut_service, tol_mmhg=0.9, dut_cfg=None, identity=None,
+                 on_full_rescan=None):
         super().__init__()
         self.dut = dut_service
+        self.on_full_rescan = on_full_rescan
         self.cfg = dut_cfg if dut_cfg is not None else config_store.load()["dut"]
         self.default_tol = tol_mmhg
         # ★ 校准前预检容差：DUT 读数与目标差超过该值则不写校准
@@ -158,11 +175,7 @@ class SemiAutoWindow(QMainWindow):
         self._multi_results = []
         self._is_testing = False
 
-        self.setWindowTitle("血压计压力传感器半自动化校准")
-        self.resize(750, 820)
-
         self.setStyleSheet("""
-            QMainWindow { background-color: #F5F5F7; }
             QLabel { font-family: 'Microsoft YaHei'; font-size: 14px; color: #1D1D1F; }
             QLineEdit { 
                 background-color: #FFFFFF; border: 1px solid #E5E5EA; 
@@ -187,9 +200,7 @@ class SemiAutoWindow(QMainWindow):
         return lbl
 
     def _setup_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        lay = QVBoxLayout(central)
+        lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 20, 20, 20)
         lay.setSpacing(15)
 
@@ -217,6 +228,16 @@ class SemiAutoWindow(QMainWindow):
         self.btn_enter.setCursor(Qt.PointingHandCursor)
         self.btn_enter.clicked.connect(self._manual_enter)
         top_lay.addWidget(self.btn_enter)
+
+        self.btn_rescan_all = QPushButton("全量重扫")
+        self.btn_rescan_all.setStyleSheet("""
+            QPushButton { font-size: 12px; padding: 7px 10px; background-color: #F2F2F7; color: #1D1D1F; border-radius: 6px; font-weight: bold; border: none; }
+            QPushButton:hover { background-color: #E5E5EA; }
+        """)
+        self.btn_rescan_all.setCursor(Qt.PointingHandCursor)
+        self.btn_rescan_all.setToolTip("清除非产测端口记录并重新扫描全部串口")
+        self.btn_rescan_all.clicked.connect(self._on_full_rescan_clicked)
+        top_lay.addWidget(self.btn_rescan_all)
 
         self.btn_exit = QPushButton("退出产测")
         self.btn_exit.setStyleSheet("font-size: 13px; padding: 8px 16px; background-color: #FF3B30; color: white; border-radius: 6px; font-weight: bold; border: none;")
@@ -273,6 +294,16 @@ class SemiAutoWindow(QMainWindow):
         self.btn_finish.clicked.connect(self._finish_and_report)
         self.btn_finish.setEnabled(False)
         cfg_lay.addWidget(self.btn_finish, 0, 8)
+
+        self.btn_open_report = QPushButton("打开报告目录")
+        self.btn_open_report.setStyleSheet("""
+            QPushButton { font-size: 13px; padding: 0 14px; background-color: #F2F2F7; color: #1D1D1F; border-radius: 6px; font-weight: bold; border: none; }
+            QPushButton:hover { background-color: #E5E5EA; }
+        """)
+        self.btn_open_report.setFixedHeight(34)
+        self.btn_open_report.setCursor(Qt.PointingHandCursor)
+        self.btn_open_report.clicked.connect(lambda: report_manager.open_report_dir("semi"))
+        cfg_lay.addWidget(self.btn_open_report, 0, 9)
         lay.addWidget(cfg_card)
 
         # 3. 结果区
@@ -402,7 +433,8 @@ class SemiAutoWindow(QMainWindow):
             if not self._is_testing:
                 self.btn_start.setEnabled(True)
             # 已连接但身份未知（例如由主窗口/调试台先连上）时，后台补读 MAC/版本
-            if (not self._identity_reading
+            # 仅在本页可见时触发，避免隐藏页面在后台抢占共享串口
+            if (self.isVisible() and not self._identity_reading
                     and self._dev_identity.get("mac") in (None, "", "未知")
                     and self._dev_identity.get("dut_ver") in (None, "", "未知")):
                 self._refresh_identity_async()
@@ -420,6 +452,12 @@ class SemiAutoWindow(QMainWindow):
         """身份读取线程通过信号回到主线程，避免跨线程操作控件。"""
         self._dev_identity.update(ident or {})
         self.status_info.setText(device_identity_text(self._dev_identity))
+
+    def _on_full_rescan_clicked(self):
+        if callable(self.on_full_rescan):
+            self.on_full_rescan()
+        self._log("已清空非产测端口记录，开始全量重扫", "#0071E3")
+        self._manual_enter()
 
     def _manual_enter(self):
         if self.dut.ser:
@@ -685,13 +723,36 @@ class SemiAutoWindow(QMainWindow):
         self.lbl_verdict.setText("请输入下一个目标压力")
         self.lbl_verdict.setStyleSheet("font-size: 24px; font-weight: bold; color: #FF9500; background: transparent; border: none;")
 
-    def closeEvent(self, event):
-        if self._scan_timer.isActive(): self._scan_timer.stop()
-        try: self.dut.remove_state_listener(self._on_dut_state)
-        except: pass
+    def is_busy(self):
+        """是否正在扫描或校准，供主窗口判断能否切换页面。"""
+        return bool(self._is_testing
+                    or (self.worker is not None and self.worker.isRunning())
+                    or self._scan_timer.isActive())
+
+    def refresh_on_show(self):
+        """切回本页时同步一次连接状态（含按需补读身份）。"""
+        self._last_state = None
+        self._update_ui_state(self.dut.ser is not None, self.dut.port or "")
+        if (self.dut.ser is not None and not self._identity_reading
+                and self._dev_identity.get("mac") in (None, "", "未知")
+                and self._dev_identity.get("dut_ver") in (None, "", "未知")):
+            self._refresh_identity_async()
+
+    def shutdown(self):
+        if self._scan_timer.isActive():
+            self._scan_timer.stop()
+        try:
+            self.dut.remove_state_listener(self._on_dut_state)
+        except Exception:
+            pass
         if self.worker:
             self.worker.stop()
-            self.worker.sig_log.disconnect(self._log)
-            self.worker.sig_finish.disconnect(self._on_ui_finish)
+            try:
+                self.worker.sig_log.disconnect(self._log)
+            except Exception:
+                pass
+            try:
+                self.worker.sig_finish.disconnect(self._on_ui_finish)
+            except Exception:
+                pass
             self.worker = None
-        event.accept()

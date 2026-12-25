@@ -8,6 +8,7 @@ build/
 dist/
 dist_single/
 *.spec
+!BloodPressureSensorAutoCalibration.spec
 
 # 运行时产物
 *.log

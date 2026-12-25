@@ -11,9 +11,9 @@ import threading
 import time
 import traceback
 
-from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QTextEdit, QLineEdit, QCheckBox,
-                               QPushButton, QMessageBox, QProgressBar,
+                               QPushButton, QProgressBar,
                                QTableWidget, QTableWidgetItem, QHeaderView,
                                QAbstractItemView, QSizePolicy)
 from PySide6.QtCore import QTimer, Qt, Signal
@@ -29,15 +29,18 @@ RES_COLS = ["槽位", "#", "目标 (mmHg)", "BPA 实际", "DUT 回读", "|差值
 VER_COL = 3   # 固件版本所在列，自动缩字号适配
 
 
-class MultiWindow(QMainWindow):
+class MultiWindow(QWidget):
     sig_update_progress = Signal(int, int, str)
     sig_abort_progress = Signal()
 
-    def __init__(self, cfg, bpa_srv, on_session_end, parent=None):
+    def __init__(self, cfg, bpa_srv, on_session_end, on_request_home=None,
+                 on_reconnect_bpa=None, parent=None):
         super().__init__(parent)
         self.cfg = cfg
         self.bpa_srv = bpa_srv
         self.on_session_end = on_session_end   # 回调(remaining_ports, ignored_ports)
+        self.on_request_home = on_request_home  # 仅剩 1 台时请求切回自动化校准页
+        self.on_reconnect_bpa = on_reconnect_bpa
 
         self.ui_q = queue.Queue()
         self.abort_evt = threading.Event()
@@ -62,15 +65,6 @@ class MultiWindow(QMainWindow):
         self._report_aborted = False
         self.res_rows = {}
 
-        self.setWindowTitle("多产品批量校准 (共享 BPA 压力源)")
-        self.resize(980, 900)
-        self.setStyleSheet("""
-            QMainWindow {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                            stop:0 #F2F6FA, stop:1 #F8F5FC);
-            }
-        """)
-
         self._setup_ui()
 
         self.sig_update_progress.connect(self._update_progress)
@@ -86,9 +80,7 @@ class MultiWindow(QMainWindow):
 
     # ==================== UI ====================
     def _setup_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        lay = QVBoxLayout(central)
+        lay = QVBoxLayout(self)
         lay.setContentsMargins(25, 20, 25, 20)
         lay.setSpacing(12)
 
@@ -112,6 +104,18 @@ class MultiWindow(QMainWindow):
         top_lay.addWidget(self.press_lbl)
         top_lay.addStretch()
         top_lay.addWidget(self.slots_lbl)
+        self.btn_reconnect_bpa = QPushButton("重新连接 BPA")
+        self.btn_reconnect_bpa.setFixedHeight(30)
+        self.btn_reconnect_bpa.setCursor(Qt.PointingHandCursor)
+        self.btn_reconnect_bpa.setToolTip("重新初始化并连接 BPA700")
+        self.btn_reconnect_bpa.setStyleSheet(
+            "QPushButton { background:#F2F2F7; color:#1D1D1F; border:none; border-radius:7px;"
+            " padding:0 12px; font-family:'Microsoft YaHei'; font-size:12px; font-weight:bold; }"
+            "QPushButton:hover { background:#E5E5EA; }"
+        )
+        self.btn_reconnect_bpa.clicked.connect(self._on_reconnect_bpa_clicked)
+        top_lay.addSpacing(10)
+        top_lay.addWidget(self.btn_reconnect_bpa)
         lay.addWidget(top)
 
         # ---- 槽位表 ----
@@ -164,6 +168,15 @@ class MultiWindow(QMainWindow):
         self.btn_stop.setFixedSize(100, 36)
         self.btn_stop.clicked.connect(self._stop_cal)
         self.btn_stop.setEnabled(False)
+        self.btn_open_report = QPushButton("打开报告目录")
+        self.btn_open_report.setFixedHeight(36)
+        self.btn_open_report.setCursor(Qt.PointingHandCursor)
+        self.btn_open_report.setStyleSheet(
+            "QPushButton { background:#F2F2F7; color:#1D1D1F; border:none; border-radius:8px;"
+            " padding:0 14px; font-family:'Microsoft YaHei'; font-weight:bold; font-size:13px; }"
+            "QPushButton:hover { background:#E5E5EA; }"
+        )
+        self.btn_open_report.clicked.connect(lambda: report_manager.open_report_dir("multi"))
         self.chk_verify = QCheckBox("校准完成后压力验证 (80/270)")
         self.chk_verify.setStyleSheet("font-weight: bold; color: #0071E3;")
         self.chk_verify.setChecked(True)
@@ -174,14 +187,23 @@ class MultiWindow(QMainWindow):
         self.input_tol.setAlignment(Qt.AlignCenter)
         self.input_tol.setValidator(QDoubleValidator(0.0, 99.9, 2))
         self.input_tol.setStyleSheet("QLineEdit { border: 1px solid #E5E5EA; border-radius: 6px; background-color: #FFFFFF; font-weight: bold; font-size: 13px; color: #1D1D1F; }")
+
+        self.chk_zero_cal = QCheckBox("压力为0时先标定零点")
+        self.chk_zero_cal.setStyleSheet("font-weight: bold; color: #0071E3;")
+        self.chk_zero_cal.setChecked(False)
+        self.chk_zero_cal.setToolTip("勾选后：BPA泄压到0时，先向DUT发送0x66(0mmHg)零点参考标定，再充气到目标档位。")
+
         act_lay.addWidget(self.btn_start)
         act_lay.addWidget(self.btn_stop)
+        act_lay.addWidget(self.btn_open_report)
         act_lay.addSpacing(15)
         act_lay.addWidget(self.chk_verify)
         act_lay.addSpacing(15)
         act_lay.addWidget(lbl_tol)
         act_lay.addWidget(self.input_tol)
         act_lay.addWidget(QLabel("mmHg"))
+        act_lay.addSpacing(15)
+        act_lay.addWidget(self.chk_zero_cal)
         act_lay.addStretch()
         lay.addLayout(act_lay)
 
@@ -410,6 +432,10 @@ class MultiWindow(QMainWindow):
         threading.Thread(target=lambda: self.manager.release_slot(slot, send_exit=True),
                          daemon=True).start()
 
+    def _on_reconnect_bpa_clicked(self):
+        if callable(self.on_reconnect_bpa):
+            self.on_reconnect_bpa()
+
     # ==================== 会话管理 ====================
     def begin_session(self):
         """窗口打开/复用时启动设备管理器。"""
@@ -477,9 +503,11 @@ class MultiWindow(QMainWindow):
         self._report_aborted = False
         self._report_start_ts = time.strftime("%Y-%m-%d %H:%M:%S")
         do_verify = self.chk_verify.isChecked()
+        do_zero_cal = self.chk_zero_cal.isChecked()
         # 批次级配置存为实例变量，供报告生成时直接使用
         self._batch_tol = tol_val
         self._batch_do_verify = do_verify
+        self._batch_zero_cal = do_zero_cal
         for ch in channels:
             self._reports[ch.slot] = {
                 "meta": {
@@ -510,6 +538,7 @@ class MultiWindow(QMainWindow):
             try:
                 cal = MultiCalibrator(self.cfg, self.bpa_srv, channels,
                                       self.ui_q, self.abort_evt, do_verify=do_verify)
+                cal.do_zero_cal = do_zero_cal
                 cal.sig.progress_bar.connect(self.sig_update_progress)
                 self.bpa_srv.start_trace()
                 cal.run()
@@ -671,7 +700,10 @@ class MultiWindow(QMainWindow):
             self._return_timer.start(400)
             return
         self._log("仅剩 1 台设备，自动返回单台自动化校准界面...")
-        self.close()
+        if callable(self.on_request_home):
+            self.on_request_home()
+        else:
+            self.close()
 
     # ==================== 结果与报告 ====================
     def _adjust_res_table_height(self):
@@ -801,23 +833,29 @@ class MultiWindow(QMainWindow):
     def _log(self, msg):
         self.log_txt.append(msg)
 
-    # ==================== 关闭 ====================
-    def closeEvent(self, event):
-        if self._running:
-            ret = QMessageBox.question(
-                self, "校准进行中",
-                "批量校准正在进行，关闭窗口将中止流程。\n确定关闭吗？",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if ret != QMessageBox.Yes:
-                event.ignore()
-                return
-            self.abort_evt.set()
+    # ==================== 页面生命周期 ====================
+    def is_session_active(self):
+        return self._session_active
+
+    def is_busy(self):
+        """批量校准进行中时禁止切换页面。"""
+        return bool(self._running)
+
+    def deactivate(self):
+        """离开多通道页面：结束本轮会话并通知主窗口恢复侦测。"""
+        self._return_timer.stop()
         remaining, ignored = self.end_session()
-        self.timer.stop()
-        self.press_timer.stop()
         try:
             if callable(self.on_session_end):
                 self.on_session_end(remaining or [], ignored or [])
         except Exception:
             pass
-        event.accept()
+
+    def shutdown(self):
+        """主窗口关闭时彻底收尾，不再触发页面切换回调。"""
+        if self._running:
+            self.abort_evt.set()
+        self._return_timer.stop()
+        self.end_session()
+        self.timer.stop()
+        self.press_timer.stop()

@@ -1,4 +1,5 @@
 # ui_qt/main_window.py
+import os
 import threading
 import queue
 import time
@@ -8,13 +9,15 @@ from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                                QLabel, QTextEdit, QFrame, QLineEdit, QCheckBox,
                                QPushButton, QMessageBox, QProgressBar,
                                QTableWidget, QTableWidgetItem, QHeaderView,
-                               QAbstractItemView, QSizePolicy)
+                               QAbstractItemView, QSizePolicy, QStackedWidget)
 from PySide6.QtCore import QTimer, Qt, QMetaObject, Slot, Signal
 from PySide6.QtGui import QIntValidator, QAction, QDoubleValidator, QColor, QFont
 
 import config_store
+from version import APP_VERSION
 from ui_qt.widgets import (GlassCard, MacButton, ShrinkLabel,
-                           device_identity_text, PointRow)
+                           device_identity_text, PointRow, NavButton)
+from ui_qt.app_icon import generate_bpa_icon
 from device.bpa_service import BPAService
 from device.dut_service import DutService
 from device.port_blacklist import BLACKLIST
@@ -25,6 +28,10 @@ from ui_qt.dut_debug_window import DutDebugWindow
 from ui_qt.about_dialog import AboutDialog
 from ui_qt.semi_auto_window import SemiAutoWindow
 from ui_qt.multi_window import MultiWindow
+from ui_qt.firmware_page import FirmwarePage
+from ui_qt.deflation_page import DeflationPage
+from ui_qt.static_pressure_page import StaticPressurePage
+from ui_qt.chip_burn_page import ChipBurnPage
 from report import report_manager
 
 
@@ -54,9 +61,18 @@ class MainWindow(QMainWindow):
                                   self.cfg["dut"].get("read_mac_ver", ""))
         self.dut_srv.ui_lost_cb = lambda: self.ui_q.put(("dut_lost",))
 
-        self.debug_win = None
-        self.semi_auto_win = None
-        self.multi_win = None
+        # 页面实例：懒加载后常驻 QStackedWidget，切页不销毁
+        self.debug_page = None
+        self.semi_auto_page = None
+        self.multi_page = None
+        self.firmware_page = None
+        self.deflation_page = None
+        self.static_page = None
+        self.chip_page = None
+        self._pages = {}
+        self._current_page = 0
+        self._switching = False
+        self._closing = False
         self._pending_multi = False
 
         # ========== 多设备侦测：DUT >= 2 台时自动切换到多通道模式 ==========
@@ -95,8 +111,9 @@ class MainWindow(QMainWindow):
         self.identity_timer = QTimer(self)
         self.identity_timer.timeout.connect(self._auto_identity_refresh)
 
-        self.setWindowTitle("血压计压力传感器自动化校准")
-        self.resize(900, 920)
+        self.setWindowTitle("血压计综合测试系统")
+        self.resize(1440, 920)
+        self.setMinimumWidth(1360)
 
         self.setStyleSheet("""
             QMainWindow { 
@@ -105,7 +122,6 @@ class MainWindow(QMainWindow):
             }
         """)
 
-        self._setup_menu()
         self._setup_ui()
 
         self.sig_update_progress.connect(self._update_progress)
@@ -142,22 +158,146 @@ class MainWindow(QMainWindow):
             return {self.dut_srv.port}
         return set()
 
+    # ==================== 页面切换 ====================
+    def _set_nav_active(self, index):
+        for i, btn in ((0, self.nav_home), (1, self.nav_semi),
+                       (2, self.nav_multi), (3, self.nav_debug),
+                       (4, self.nav_firmware), (5, self.nav_deflation),
+                       (6, self.nav_chip), (7, self.nav_static)):
+            btn.set_active(i == index)
+
+    def _on_nav_clicked(self, index):
+        self._switch_page(index)
+
+    def _current_page_busy(self):
+        if self._current_page == 0:
+            return self._is_worker_running
+        if self._current_page == 1:
+            return self.semi_auto_page is not None and self.semi_auto_page.is_busy()
+        if self._current_page == 2:
+            return self.multi_page is not None and self.multi_page.is_busy()
+        if self._current_page == 3:
+            return self.debug_page is not None and self.debug_page.is_busy()
+        if self._current_page == 4:
+            return self.firmware_page is not None and self.firmware_page.is_busy()
+        if self._current_page == 5:
+            return self.deflation_page is not None and self.deflation_page.is_busy()
+        if self._current_page == 6:
+            return self.chip_page is not None and self.chip_page.is_busy()
+        if self._current_page == 7:
+            return self.static_page is not None and self.static_page.is_busy()
+        return False
+
+    def _is_multi_session_active(self):
+        return self.multi_page is not None and self.multi_page.is_session_active()
+
+    def _ensure_page(self, index):
+        if index in self._pages:
+            return self._pages[index]
+        if index == 1:
+            tol = self.cfg["compare"]["tol_mmhg"]
+            page = SemiAutoWindow(self.dut_srv, tol, self.cfg["dut"],
+                                  identity=dict(self._dev_identity),
+                                  on_full_rescan=self._prepare_full_rescan)
+            self.semi_auto_page = page
+        elif index == 2:
+            page = MultiWindow(self.cfg, self.bpa_srv,
+                               on_session_end=self._on_multi_session_end,
+                               on_request_home=self._on_multi_request_home,
+                               on_reconnect_bpa=self._connect_bpa_only)
+            self.multi_page = page
+        elif index == 4:
+            page = FirmwarePage()
+            self.firmware_page = page
+        elif index == 5:
+            page = DeflationPage()
+            self.deflation_page = page
+        elif index == 7:
+            page = StaticPressurePage(self.dut_srv, self.cfg["dut"],
+                                      self.cfg.get("timing", {}))
+            self.static_page = page
+        elif index == 6:
+            page = ChipBurnPage()
+            self.chip_page = page
+        else:
+            page = DutDebugWindow(dut_service=self.dut_srv,
+                                  on_full_rescan=self._prepare_full_rescan)
+            self.debug_page = page
+        self._pages[index] = page
+        self.stack.addWidget(page)
+        return page
+
+    def _switch_page(self, index):
+        if self._closing or self._switching:
+            return
+        if index == self._current_page:
+            return
+        if self._current_page_busy():
+            QMessageBox.information(
+                self, "无法切换",
+                "当前任务正在进行中，请等待完成或先中止后再切换页面。")
+            return
+        # 先处理离开当前页面的资源收尾
+        if self._current_page == 2 and self.multi_page is not None:
+            self.multi_page.deactivate()
+        elif self._current_page == 4 and self.firmware_page is not None:
+            self.firmware_page.release_connection()
+            try:
+                self.detector.resume()
+            except Exception:
+                pass
+        elif self._current_page == 5 and self.deflation_page is not None:
+            self.deflation_page.deactivate()
+            if index != 7:
+                self._resume_main_bpa()
+        elif self._current_page == 6 and self.chip_page is not None:
+            self.chip_page.deactivate()
+            try:
+                self.detector.resume()
+            except Exception:
+                pass
+        elif self._current_page == 7 and self.static_page is not None:
+            self.static_page.deactivate()
+            if index != 5:
+                self._resume_main_bpa()
+        if index == 2:
+            self._enter_multi_mode()
+            return
+        if index == 4:
+            self._enter_firmware_mode()
+            return
+        if index == 5:
+            self._enter_deflation_mode()
+            return
+        if index == 6:
+            self._enter_chip_mode()
+            return
+        if index == 7:
+            self._enter_static_mode()
+            return
+        page = self._ensure_page(index)
+        self._current_page = index
+        self.stack.setCurrentWidget(page)
+        self._set_nav_active(index)
+        if hasattr(page, "refresh_on_show"):
+            page.refresh_on_show()
+
     def _enter_multi_mode(self):
-        """切换到多通道批量校准：释放单通道串口（设备保持产测态），快切多通道窗口。
+        """切换到多产品批量校准页面：释放单通道串口（设备保持产测态）并启动会话。
 
         ★ Windows 串口物理关闭通常在 ~200ms 内完成，这里给 250ms 保险。
         同时暂停侦测器，避免它在物理释放期间抢先重新探测/接管端口。
         """
-        if self.multi_win is not None:
-            if self.multi_win.isVisible():
-                self.multi_win.activateWindow()
-                return
-            self.multi_win = None
+        if self._closing or self._switching:
+            return
+        if self._current_page == 2 and self._is_multi_session_active():
+            return
         if self._is_worker_running:
             # 单通道校准进行中：延后到流程结束再切换
             self._pending_multi = True
             self._log("检测到多台设备，将在当前校准结束后切换到多通道模式")
             return
+        self._switching = True
         self.dut_scan_timeout.stop()
         self._want_identity = False
         try:
@@ -170,41 +310,183 @@ class MainWindow(QMainWindow):
             pass
         self._apply_disconnected_ui()
         # ★ 暂停侦测器：close() 后 250ms 内物理关闭未完成，侦测器若继续探测会
-        # 得到"被占用"并刷日志。等 MultiWindow 开起来后再 resume。
+        # 得到"被占用"并刷日志。等多通道页面起来后再 resume。
         self.detector.pause()
 
         def _open_multi_later():
+            self._switching = False
+            if self._closing:
+                return
             try:
                 self.detector.resume()
             except Exception:
                 pass
-            self.multi_win = MultiWindow(self.cfg, self.bpa_srv,
-                                         on_session_end=self._on_multi_session_end)
-            self.multi_win.setAttribute(Qt.WA_DeleteOnClose)
-            self.multi_win.begin_session()
-            self.multi_win.show()
-            self.showMinimized()
+            page = self._ensure_page(2)
+            self._current_page = 2
+            self.stack.setCurrentWidget(page)
+            self._set_nav_active(2)
+            page.begin_session()
 
         QTimer.singleShot(250, _open_multi_later)
 
+    def _enter_firmware_mode(self):
+        """切换到固件升级页面：先释放 DUT 串口并暂停侦测器，避免串口抢占。"""
+        if self._closing or self._switching:
+            return
+        if self._current_page == 4:
+            return
+        self._switching = True
+        self._auto_connect_block_until = time.time() + 3.0
+        self.dut_scan_timeout.stop()
+        self._want_identity = False
+        try:
+            self.dut_srv.stop_watcher()
+        except Exception:
+            pass
+        try:
+            self.dut_srv.close()
+        except Exception:
+            pass
+        self._apply_disconnected_ui()
+        self.detector.pause()
+
+        def _open_firmware_later():
+            self._switching = False
+            if self._closing:
+                return
+            page = self._ensure_page(4)
+            self._current_page = 4
+            self.stack.setCurrentWidget(page)
+            self._set_nav_active(4)
+            page.refresh_on_show()
+
+        QTimer.singleShot(250, _open_firmware_later)
+
+    def _enter_chip_mode(self):
+        """切换到芯片烧录台：先释放 DUT 串口并暂停侦测器，避免串口抢占。"""
+        if self._closing or self._switching:
+            return
+        if self._current_page == 6:
+            return
+        self._switching = True
+        self._auto_connect_block_until = time.time() + 3.0
+        self.dut_scan_timeout.stop()
+        self._want_identity = False
+        try:
+            self.dut_srv.stop_watcher()
+        except Exception:
+            pass
+        try:
+            self.dut_srv.close()
+        except Exception:
+            pass
+        self._apply_disconnected_ui()
+        self.detector.pause()
+
+        def _open_chip_later():
+            self._switching = False
+            if self._closing:
+                return
+            page = self._ensure_page(6)
+            self._current_page = 6
+            self.stack.setCurrentWidget(page)
+            self._set_nav_active(6)
+            page.refresh_on_show()
+
+        QTimer.singleShot(250, _open_chip_later)
+
+    def _enter_deflation_mode(self):
+        """切换到慢气阀测试页：先释放主 BPAService，把 BPA700 交给页面 SDK。"""
+        if self._closing or self._switching:
+            return
+        if self._current_page == 5:
+            return
+        self._switching = True
+        try:
+            self.bpa_srv.close()
+        except Exception:
+            pass
+        self.bpa_dot.setStyleSheet("color: #C7C7CC; font-size: 16px;")
+        self.bpa_lbl.setText("已释放（慢气阀测试占用）")
+        self.btn_connect_bpa.setEnabled(False)
+        self._check_ready()
+
+        def _open_deflation_later():
+            self._switching = False
+            if self._closing:
+                return
+            page = self._ensure_page(5)
+            self._current_page = 5
+            self.stack.setCurrentWidget(page)
+            self._set_nav_active(5)
+            page.refresh_on_show()
+
+        QTimer.singleShot(300, _open_deflation_later)
+
+    def _enter_static_mode(self):
+        """切换到静态压测试页：先释放主 BPAService，把 BPA700 交给页面。"""
+        if self._closing or self._switching:
+            return
+        if self._current_page == 7:
+            return
+        self._switching = True
+        try:
+            self.bpa_srv.close()
+        except Exception:
+            pass
+        self.bpa_dot.setStyleSheet("color: #C7C7CC; font-size: 16px;")
+        self.bpa_lbl.setText("已释放（静态压测试占用）")
+        self.btn_connect_bpa.setEnabled(False)
+        self._check_ready()
+
+        def _open_static_later():
+            self._switching = False
+            if self._closing:
+                return
+            page = self._ensure_page(7)
+            self._current_page = 7
+            self.stack.setCurrentWidget(page)
+            self._set_nav_active(7)
+            page.refresh_on_show()
+
+        QTimer.singleShot(300, _open_static_later)
+
+    def _resume_main_bpa(self):
+        """慢气阀测试页释放 BPA700 后，恢复主 BPAService 连接。"""
+        if self._closing:
+            return
+        self.bpa_dot.setStyleSheet("color: #FF9500; font-size: 16px;")
+        self.bpa_lbl.setText("连接中...")
+        self.btn_connect_bpa.setEnabled(False)
+        try:
+            self.bpa_srv.connect()
+        except Exception:
+            pass
+
+    def _on_multi_request_home(self):
+        """多通道页仅剩 1 台设备时，请求切回自动化校准页。"""
+        if self._closing or self._current_page != 2:
+            return
+        self._switch_page(0)
+
     def _on_multi_session_end(self, remaining_ports, ignored_ports):
-        """多通道窗口关闭：恢复侦测，按需自动重连仅剩的一台设备。"""
-        self.multi_win = None
-        # 多通道刚关闭：短时间内不再自动进入（防"闪窗"循环）
+        """多通道会话结束：恢复侦测，按需自动重连仅剩的一台设备。"""
+        # 多通道刚结束：短时间内不再自动进入（防"闪窗"循环）
         self._multi_cooldown_until = time.time() + 4.0
+        if self._closing:
+            return
         try:
             self.detector.ignore_ports(ignored_ports)
             self.detector.resume()
         except Exception:
             pass
-        if self.isMinimized():
-            self.showNormal()
-        self.activateWindow()
         if len(remaining_ports) == 1:
             port = remaining_ports[0]
             self._log(f"已返回单通道模式，重连 {port} ...")
 
             def _reconnect_later():
+                if self._closing or self._switching or self._current_page in (4, 5, 6):
+                    return
                 try:
                     self.dut_srv.clear_released(port)
                     self._connect_dut_only()
@@ -216,120 +498,127 @@ class MainWindow(QMainWindow):
     def _on_dut_state(self, connected: bool, port: str):
         self.ui_q.put(("dut_state", connected, port))
 
-    def _setup_menu(self):
-        menubar = self.menuBar()
-        menubar.setStyleSheet("""
-            QMenuBar { background-color: transparent; color: #1D1D1F;
-                font-family: 'Microsoft YaHei'; font-size: 13px; padding: 2px; }
-            QMenuBar::item { padding: 4px 10px; background: transparent; border-radius: 4px; }
-            QMenuBar::item:selected { background-color: #E5E5EA; }
-            QMenu { background-color: #FFFFFF; border: 1px solid #E5E5EA;
-                border-radius: 6px; padding: 4px; }
-            QMenu::item { padding: 6px 24px 6px 12px; border-radius: 4px; }
-            QMenu::item:selected { background-color: #0071E3; color: #FFFFFF; }
-        """)
-
-        dev_menu = menubar.addMenu("设备")
-        act_bpa = QAction("重新连接 BPA700", self)
-        act_bpa.triggered.connect(self._connect_bpa_only)
-        dev_menu.addAction(act_bpa)
-        act_dut = QAction("重新扫描血压计", self)
-        act_dut.triggered.connect(lambda: self._connect_dut_only())
-        dev_menu.addAction(act_dut)
-        act_clear_bl = QAction("清除非产测端口记录（全量重扫）", self)
-        act_clear_bl.triggered.connect(lambda: self._connect_dut_only(force=True))
-        dev_menu.addAction(act_clear_bl)
-        dev_menu.addSeparator()
-        act_exit_factory = QAction("强制退出 DUT 产测", self)
-        act_exit_factory.triggered.connect(self._manual_exit_factory)
-        dev_menu.addAction(act_exit_factory)
-
-        tool_menu = menubar.addMenu("工具")
-        act_debug_dut = QAction("DUT 串口深度调试", self)
-        act_debug_dut.triggered.connect(self._open_dut_debug)
-        tool_menu.addAction(act_debug_dut)
-
-        act_semi_auto = QAction("半自动化校准 (手动控压)", self)
-        act_semi_auto.triggered.connect(self._open_semi_auto)
-        tool_menu.addAction(act_semi_auto)
-
-        act_multi = QAction("多产品批量校准", self)
-        act_multi.triggered.connect(self._enter_multi_mode)
-        tool_menu.addAction(act_multi)
-
-        # ========== 报告菜单 ==========
-        report_menu = menubar.addMenu("报告")
-        act_open_auto = QAction("打开自动化报告目录", self)
-        act_open_auto.triggered.connect(lambda: report_manager.open_report_dir("auto"))
-        report_menu.addAction(act_open_auto)
-        act_open_semi = QAction("打开半自动化报告目录", self)
-        act_open_semi.triggered.connect(lambda: report_manager.open_report_dir("semi"))
-        report_menu.addAction(act_open_semi)
-
-        help_menu = menubar.addMenu("帮助")
-        act_about = QAction("关于本工具", self)
-        act_about.triggered.connect(self._show_about)
-        help_menu.addAction(act_about)
+    def _prepare_full_rescan(self):
+        """清空非产测端口记录并重置侦测器扫描状态，供各页面全量重扫入口复用。"""
+        try:
+            BLACKLIST.clear()
+            self.detector.reset_scan_state()
+        except Exception:
+            pass
+        self._log("已清空非产测端口记录，开始全量重扫")
 
     def _open_dut_debug(self):
-        if self.debug_win is not None and self.debug_win.isVisible():
-            self.debug_win.activateWindow()
-            self.showMinimized()
-            return
-        
-        self.debug_win = DutDebugWindow(dut_service=self.dut_srv)
-        
-        # 绑定关闭恢复信号
-        self.debug_win.setAttribute(Qt.WA_DeleteOnClose)
-        self.debug_win.destroyed.connect(self._on_dut_debug_closed)
-        
-        self.debug_win.show()
-        self.showMinimized()  # ★ 打开调试台后，主窗口最小化
+        self._switch_page(3)
 
     def _open_semi_auto(self):
-        if self.semi_auto_win is not None and self.semi_auto_win.isVisible():
-            self.semi_auto_win.activateWindow()
-            self.showMinimized()
-            return
-        
-        tol = self.cfg["compare"]["tol_mmhg"]
-        self.semi_auto_win = SemiAutoWindow(self.dut_srv, tol, self.cfg["dut"],
-                                            identity=dict(self._dev_identity))
-        
-        # 绑定关闭恢复信号
-        self.semi_auto_win.setAttribute(Qt.WA_DeleteOnClose)
-        self.semi_auto_win.destroyed.connect(self._on_semi_auto_closed)
-        
-        self.semi_auto_win.show()
-        self.showMinimized()  # ★ 打开半自动后，主窗口最小化
-
-    def _on_dut_debug_closed(self):
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(50, self._restore_from_child)
-
-    def _on_semi_auto_closed(self):
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(50, self._restore_from_child)
-
-    def _restore_from_child(self):
-        # 清理引用，防止下次打开判定为已存在
-        self.debug_win = None
-        self.semi_auto_win = None
-        
-        if self.isMinimized():
-            self.showNormal()
-        self.activateWindow()
+        self._switch_page(1)
 
     def _show_about(self):
         about = AboutDialog(self)
         about.exec()
 
+    def _build_sidebar(self):
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(180)
+        sidebar.setStyleSheet("""
+            QFrame#sidebar { background-color: #FFFFFF; border-right: 1px solid #E5E5EA; }
+            QLabel#sidebarTitle { color: #1D1D1F; font-family: 'Microsoft YaHei';
+                font-size: 13px; font-weight: bold; background: transparent; border: none; }
+            QLabel#sidebarSub { color: #8E8E93; font-family: 'Microsoft YaHei';
+                font-size: 11px; background: transparent; border: none; }
+            QLabel#sidebarSection { color: #8E8E93; font-family: 'Microsoft YaHei';
+                font-size: 11px; background: transparent; border: none; }
+            QLabel#sidebarVersion { color: #AEAEB2; font-family: 'Microsoft YaHei';
+                font-size: 11px; background: transparent; border: none; }
+        """)
+        lay = QVBoxLayout(sidebar)
+        lay.setContentsMargins(12, 18, 12, 14)
+        lay.setSpacing(6)
+
+        brand = QHBoxLayout()
+        brand.setSpacing(8)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(generate_bpa_icon().pixmap(32, 32))
+        icon_lbl.setFixedSize(32, 32)
+        icon_lbl.setStyleSheet("background: transparent; border: none;")
+        brand.addWidget(icon_lbl)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(1)
+        title_lbl = QLabel("血压计")
+        title_lbl.setObjectName("sidebarTitle")
+        sub_lbl = QLabel("综合测试系统")
+        sub_lbl.setObjectName("sidebarSub")
+        title_box.addWidget(title_lbl)
+        title_box.addWidget(sub_lbl)
+        brand.addLayout(title_box)
+        brand.addStretch()
+        lay.addLayout(brand)
+        lay.addSpacing(18)
+
+        sec_lbl = QLabel("功能导航")
+        sec_lbl.setObjectName("sidebarSection")
+        lay.addWidget(sec_lbl)
+        lay.addSpacing(4)
+
+        self.nav_home = NavButton("自动化校准", "home", active=True)
+        self.nav_home.clicked.connect(lambda: self._on_nav_clicked(0))
+        lay.addWidget(self.nav_home)
+
+        self.nav_semi = NavButton("半自动校准", "semi")
+        self.nav_semi.clicked.connect(lambda: self._on_nav_clicked(1))
+        lay.addWidget(self.nav_semi)
+
+        self.nav_multi = NavButton("多产品校准", "multi")
+        self.nav_multi.clicked.connect(lambda: self._on_nav_clicked(2))
+        lay.addWidget(self.nav_multi)
+
+        self.nav_deflation = NavButton("慢气阀测试", "deflation")
+        self.nav_deflation.clicked.connect(lambda: self._on_nav_clicked(5))
+        lay.addWidget(self.nav_deflation)
+
+        self.nav_static = NavButton("静态压测试", "static")
+        self.nav_static.clicked.connect(lambda: self._on_nav_clicked(7))
+        lay.addWidget(self.nav_static)
+
+        self.nav_firmware = NavButton("固件包升级", "firmware")
+        self.nav_firmware.clicked.connect(lambda: self._on_nav_clicked(4))
+        lay.addWidget(self.nav_firmware)
+
+        self.nav_chip = NavButton("串口烧录台", "chip")
+        self.nav_chip.clicked.connect(lambda: self._on_nav_clicked(6))
+        lay.addWidget(self.nav_chip)
+
+        self.nav_debug = NavButton("产测调试台", "debug")
+        self.nav_debug.clicked.connect(lambda: self._on_nav_clicked(3))
+        lay.addWidget(self.nav_debug)
+
+        lay.addStretch()
+        self.nav_about = NavButton("关于本工具", "about")
+        self.nav_about.clicked.connect(self._show_about)
+        lay.addWidget(self.nav_about)
+        lay.addSpacing(4)
+        ver_lbl = QLabel(f"v{APP_VERSION}")
+        ver_lbl.setObjectName("sidebarVersion")
+        lay.addWidget(ver_lbl)
+        return sidebar
+
     def _setup_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
+        root_layout = QHBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+        root_layout.addWidget(self._build_sidebar())
+
+        self.stack = QStackedWidget()
+        root_layout.addWidget(self.stack, 1)
+
+        self.home_page = QWidget()
+        main_layout = QVBoxLayout(self.home_page)
         main_layout.setContentsMargins(25, 20, 25, 20)
         main_layout.setSpacing(15)
+        self.stack.addWidget(self.home_page)
 
         dev_card = GlassCard(radius=14)
         dev_lay = QHBoxLayout(dev_card)
@@ -339,8 +628,9 @@ class MainWindow(QMainWindow):
         bpa_row = QHBoxLayout()
         self.bpa_dot = QLabel("●"); self.bpa_dot.setStyleSheet("color: #FF9500; font-size: 16px;")
         self.bpa_lbl = QLabel("连接中..."); self.bpa_lbl.setStyleSheet("color: #6E6E73;")
-        self.btn_connect_bpa = MacButton("连接 BPA", "primary")
+        self.btn_connect_bpa = MacButton("连接/重连 BPA", "primary")
         self.btn_connect_bpa.setFixedHeight(32)
+        self.btn_connect_bpa.setToolTip("连接或重新初始化 BPA700")
         self.btn_connect_bpa.setEnabled(False)
         self.btn_connect_bpa.clicked.connect(self._connect_bpa_only)
 
@@ -369,7 +659,19 @@ class MainWindow(QMainWindow):
         self.dut_lbl = QLabel("未识别"); self.dut_lbl.setStyleSheet("color: #6E6E73;")
         self.btn_connect_dut = MacButton("连接设备", "primary")
         self.btn_connect_dut.setFixedHeight(32)
+        self.btn_connect_dut.setToolTip("扫描并连接血压计；已连接时刷新 MAC/版本")
         self.btn_connect_dut.clicked.connect(lambda: self._connect_dut_only())
+        self.btn_rescan_all = QPushButton("全量重扫")
+        self.btn_rescan_all.setFixedHeight(32)
+        self.btn_rescan_all.setCursor(Qt.PointingHandCursor)
+        self.btn_rescan_all.setToolTip("清除非产测端口记录并重新扫描全部串口")
+        self.btn_rescan_all.setStyleSheet(
+            "QPushButton { background:#F2F2F7; color:#1D1D1F; border:none; border-radius:7px;"
+            " padding:0 10px; font-family:'Microsoft YaHei'; font-size:12px; font-weight:bold; }"
+            "QPushButton:hover { background:#E5E5EA; }"
+            "QPushButton:disabled { background:#E5E5EA; color:#AEAEB2; }"
+        )
+        self.btn_rescan_all.clicked.connect(lambda: self._connect_dut_only(force=True))
         self.btn_exit_dut = MacButton("退出产测", "danger")
         self.btn_exit_dut.setFixedHeight(32)
         self.btn_exit_dut.setEnabled(False)
@@ -379,6 +681,7 @@ class MainWindow(QMainWindow):
         dut_row.addWidget(self.dut_lbl)
         dut_row.addSpacing(10)
         dut_row.addWidget(self.btn_connect_dut)
+        dut_row.addWidget(self.btn_rescan_all)
         dut_row.addWidget(self.btn_exit_dut)
         dut_box.addLayout(dut_row)
         self.dut_info = ShrinkLabel(device_identity_text(self._dev_identity),
@@ -428,6 +731,11 @@ class MainWindow(QMainWindow):
         lbl_tol_unit = QLabel("mmHg")
         lbl_tol_unit.setStyleSheet("color: #6E6E73;")
 
+        self.chk_zero_cal = QCheckBox("压力为0时先标定零点")
+        self.chk_zero_cal.setStyleSheet("font-weight: bold; color: #0071E3;")
+        self.chk_zero_cal.setChecked(False)
+        self.chk_zero_cal.setToolTip("勾选后：BPA泄压到0时，先向DUT发送0x66(0mmHg)零点参考标定，再充气到目标档位。\n某些固件需要“零点+满度”两个参考点才能计算正确映射，只发目标点会导致回读偏差。")
+
         act_lay.addWidget(self.btn_start)
         act_lay.addWidget(self.btn_stop)
         act_lay.addSpacing(15)
@@ -436,6 +744,8 @@ class MainWindow(QMainWindow):
         act_lay.addWidget(lbl_tol)
         act_lay.addWidget(self.input_tol)
         act_lay.addWidget(lbl_tol_unit)
+        act_lay.addSpacing(15)
+        act_lay.addWidget(self.chk_zero_cal)
         act_lay.addStretch()
         main_layout.addLayout(act_lay)
 
@@ -451,8 +761,19 @@ class MainWindow(QMainWindow):
         self.prog_status_lbl.setStyleSheet("color: #6E6E73; font-size: 12px; font-weight: bold;")
         self.prog_percent_lbl = QLabel("0%")
         self.prog_percent_lbl.setStyleSheet("color: #0071E3; font-size: 12px; font-weight: bold;")
+        self.btn_open_report = QPushButton("打开报告目录")
+        self.btn_open_report.setCursor(Qt.PointingHandCursor)
+        self.btn_open_report.setStyleSheet(
+            "QPushButton { background:#F2F2F7; color:#1D1D1F; border:none; border-radius:6px;"
+            " padding:5px 10px; font-family:'Microsoft YaHei'; font-size:12px; font-weight:bold; }"
+            "QPushButton:hover { background:#E5E5EA; }"
+        )
+        self.btn_open_report.clicked.connect(
+            lambda: report_manager.open_report_dir("auto"))
 
         res_header_lay.addStretch()
+        res_header_lay.addWidget(self.btn_open_report)
+        res_header_lay.addSpacing(12)
         res_header_lay.addWidget(self.prog_status_lbl)
         res_header_lay.addWidget(self.prog_percent_lbl)
 
@@ -523,11 +844,14 @@ class MainWindow(QMainWindow):
         log_lay.addWidget(self.log_txt)
         main_layout.addWidget(log_card, stretch=1)
 
+        self._pages = {0: self.home_page}
+
     def _lock_ui(self):
         self._is_worker_running = True
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self.btn_connect_dut.setEnabled(False)
+        self.btn_rescan_all.setEnabled(False)
         self.btn_exit_dut.setEnabled(True)
         self.input_tol.setEnabled(False)
         self.chk_verify.setEnabled(False)
@@ -659,6 +983,8 @@ class MainWindow(QMainWindow):
             return
 
         do_verify = self.chk_verify.isChecked()
+        do_zero_cal = self.chk_zero_cal.isChecked()
+        self._report_meta["zero_cal"] = do_zero_cal
 
         # ★ 上一轮线程若仍在收尾（极少见），不允许并发启动，避免串口被两个线程抢
         if self._worker_thread is not None and self._worker_thread.is_alive():
@@ -676,6 +1002,7 @@ class MainWindow(QMainWindow):
             try:
                 cal = Calibrator(self.cfg, self.bpa_srv, self.dut_srv, self.ui_q,
                                  self.abort_evt, do_verify=do_verify)
+                cal.do_zero_cal = do_zero_cal
 
                 cal.sig.progress_bar.connect(self.sig_update_progress)
 
@@ -874,10 +1201,12 @@ class MainWindow(QMainWindow):
                     self.bpa_lbl.setText("已断开")
                     self._check_ready()
                 elif cmd == "multi_required":
-                    if time.time() >= self._multi_cooldown_until:
-                        self._enter_multi_mode()
-                    else:
+                    if time.time() < self._multi_cooldown_until:
                         self._log("⏳ 多通道刚退出，稍后重新检测多台设备...")
+                    elif self._current_page == 0:
+                        self._enter_multi_mode()
+                    elif self._current_page != 2:
+                        self._log("检测到多台设备，可切换到左侧「多产品校准」")
                 elif cmd == "single":
                     self._pending_multi = False
                 elif cmd == "dut_found":
@@ -1021,6 +1350,9 @@ class MainWindow(QMainWindow):
         self._adjust_res_table_height()
 
     def _connect_bpa_only(self):
+        if self._current_page == 5:
+            self._log("慢气阀测试页面占用 BPA700 期间禁止重新连接，请先切换到其他页面")
+            return
         self.btn_connect_bpa.setEnabled(False)
         self.bpa_dot.setStyleSheet("color: #FF9500; font-size: 16px;")
         self.bpa_lbl.setText("连接中...")
@@ -1034,7 +1366,7 @@ class MainWindow(QMainWindow):
 
     def _auto_connect_dut(self, port):
         """侦测到单台 DUT 时自动接管串口并读取 MAC/版本，无需手动点“连接设备”。"""
-        if self._is_worker_running or self.multi_win is not None:
+        if self._is_worker_running or self._is_multi_session_active() or self._current_page in (4, 6):
             return
         # 手动退出产测期间/刚退出时，队列里可能还残留旧的“发现设备”通知，
         # 此时绝不能再接管端口，否则退出后串口又会被重新占用
@@ -1070,9 +1402,9 @@ class MainWindow(QMainWindow):
             self._log(f"自动连接 {port} 失败，可手动点“连接设备”")
 
     def _connect_dut_only(self, force=False):
-        if self.dut_srv.ser:
-            self._log(f"已连接 {self.dut_srv.port}，正在刷新 MAC/版本...")
-            self._refresh_identity_async()
+        if self._current_page in (4, 6):
+            page_name = "固件升级" if self._current_page == 4 else "串口烧录台"
+            self._log(f"{page_name}页面使用串口期间禁止扫描血压计，请先切换到其他页面")
             return
         if force:
             try:
@@ -1081,6 +1413,10 @@ class MainWindow(QMainWindow):
                 self._log("已清空端口黑名单，本次全量扫描")
             except Exception:
                 pass
+        if self.dut_srv.ser:
+            self._log(f"已连接 {self.dut_srv.port}，正在刷新 MAC/版本...")
+            self._refresh_identity_async()
+            return
         if self.dut_srv.is_watching:
             self._want_identity = True
             self._log("扫描已由其他界面启动，连接成功后本界面会同步 MAC/版本")
@@ -1142,6 +1478,9 @@ class MainWindow(QMainWindow):
 
     def _auto_identity_refresh(self):
         """身份兜底：已连接但还没拿到 MAC/版本时周期性重试，任何连接路径都适用。"""
+        # 静态压测试页正在占用 DUT 串口读压力，避免身份轮询抢帧
+        if self._current_page == 7:
+            return
         if self._dev_identity.get("mac", "未知") != "未知":
             self.identity_timer.stop()
             return
@@ -1172,7 +1511,7 @@ class MainWindow(QMainWindow):
             skipped = sorted(BLACKLIST.blocked_ports())
             if skipped:
                 self._log(f"已跳过非产测端口 {skipped}；若插好的血压计仍找不到，"
-                          f"请用菜单「设备 → 清除非产测端口记录（全量重扫）」")
+                          f"请点击 DUT 行「全量重扫」")
         except Exception:
             pass
 
@@ -1224,8 +1563,10 @@ class MainWindow(QMainWindow):
         if self._is_worker_running:
             self.btn_start.setEnabled(False)
             self.btn_connect_dut.setEnabled(False)
+            self.btn_rescan_all.setEnabled(False)
             return
         self.btn_connect_dut.setEnabled(True)
+        self.btn_rescan_all.setEnabled(True)
         self.btn_start.setEnabled(self.bpa_srv.is_connected and self.dut_srv.ser is not None)
         self.btn_exit_dut.setEnabled(self.dut_srv.ser is not None or self.dut_srv.is_watching)
 
@@ -1251,20 +1592,38 @@ class MainWindow(QMainWindow):
         self.log_txt.append(msg)
 
     def closeEvent(self, event):
+        self._closing = True
+        # 兜底：若清理过程被串口/驱动调用卡住，限时后强制退出进程，
+        # 避免留下无窗口的残留进程（会导致重新安装时无法自动关闭程序）。
+        watchdog = threading.Timer(2.5, lambda: os._exit(0))
+        watchdog.daemon = True
+        watchdog.start()
         self.abort_evt.set()
         self.timer.stop()
         self.press_timer.stop()
         self.dut_scan_timeout.stop()
         try: self.detector.stop()
         except Exception: pass
-        if self.multi_win:
-            try: self.multi_win.close()
+        if self.multi_page is not None:
+            try: self.multi_page.shutdown()
             except Exception: pass
-        if self.debug_win:
-            try: self.debug_win.close()
+        if self.debug_page is not None:
+            try: self.debug_page.shutdown()
             except Exception: pass
-        if self.semi_auto_win:
-            try: self.semi_auto_win.close()
+        if self.semi_auto_page is not None:
+            try: self.semi_auto_page.shutdown()
+            except Exception: pass
+        if self.firmware_page is not None:
+            try: self.firmware_page.shutdown()
+            except Exception: pass
+        if self.deflation_page is not None:
+            try: self.deflation_page.shutdown()
+            except Exception: pass
+        if self.static_page is not None:
+            try: self.static_page.shutdown()
+            except Exception: pass
+        if self.chip_page is not None:
+            try: self.chip_page.shutdown()
             except Exception: pass
         try:
             self.dut_srv.remove_state_listener(self._on_dut_state)

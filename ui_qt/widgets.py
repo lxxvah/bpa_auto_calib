@@ -3,7 +3,7 @@ from PySide6.QtWidgets import (QFrame, QPushButton, QGraphicsDropShadowEffect,
                               QLabel, QSizePolicy, QWidget, QHBoxLayout,
                               QCheckBox, QLineEdit)
 from PySide6.QtGui import (QPainter, QPainterPath, QColor, QLinearGradient,
-                           QFont, QFontMetrics, QIntValidator)
+                           QFont, QFontMetrics, QIntValidator, QPen)
 from PySide6.QtCore import Qt, QRectF
 
 
@@ -37,6 +37,163 @@ class PointRow(QWidget):
         try: return int(self.entry.text())
         except Exception: return 0
     def is_checked(self): return self.cb.isChecked()
+
+
+class NavButton(QPushButton):
+    """侧边栏功能导航按钮：左侧线性图标 + 文字，支持悬停/选中态。"""
+
+    def __init__(self, text, icon_kind="home", active=False, parent=None):
+        super().__init__(parent)
+        self._text = text
+        self._icon_kind = icon_kind
+        self._active = active
+        self._hover = False
+        self.setFixedHeight(40)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFlat(True)
+        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_active(self, active):
+        if self._active != active:
+            self._active = active
+            self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect())
+        bg = QColor("#FFFFFF")
+        if self._active:
+            bg = QColor("#E8F1FD")
+        elif self.isDown():
+            bg = QColor("#E8F1FD")
+        elif self._hover:
+            bg = QColor("#F5F5F7")
+        if bg != QColor("#FFFFFF"):
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(rect, 8, 8)
+
+        fg = QColor("#0071E3") if self._active else QColor("#6E6E73")
+        icon_rect = QRectF(12, (self.height() - 16) / 2, 16, 16)
+        self._paint_icon(p, icon_rect, fg, bg)
+
+        font = QFont("Microsoft YaHei")
+        font.setPixelSize(13)
+        font.setBold(self._active)
+        p.setFont(font)
+        p.setPen(QColor("#0071E3") if self._active else QColor("#1D1D1F"))
+        p.drawText(QRectF(38, 0, self.width() - 46, self.height()),
+                   Qt.AlignLeft | Qt.AlignVCenter, self._text)
+        p.end()
+
+    def _paint_icon(self, p, r, color, bg):
+        pen = QPen(color, 1.5)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        x, y, w, h = r.x(), r.y(), r.width(), r.height()
+        if self._icon_kind == "home":
+            path = QPainterPath()
+            path.moveTo(x + w * 0.5, y + h * 0.12)
+            path.lineTo(x + w * 0.08, y + h * 0.48)
+            path.moveTo(x + w * 0.5, y + h * 0.12)
+            path.lineTo(x + w * 0.92, y + h * 0.48)
+            path.moveTo(x + w * 0.22, y + h * 0.44)
+            path.lineTo(x + w * 0.22, y + h * 0.88)
+            path.lineTo(x + w * 0.78, y + h * 0.88)
+            path.lineTo(x + w * 0.78, y + h * 0.44)
+            p.drawPath(path)
+        elif self._icon_kind == "semi":
+            for cy, kx in ((0.22, 0.35), (0.5, 0.68), (0.78, 0.45)):
+                yy = y + h * cy
+                p.drawLine(int(x + w * 0.1), int(yy), int(x + w * 0.9), int(yy))
+                p.setBrush(bg)
+                p.drawEllipse(QRectF(x + w * kx - 2, yy - 2, 4, 4))
+                p.setBrush(Qt.NoBrush)
+        elif self._icon_kind == "multi":
+            for gx in (0.1, 0.54):
+                for gy in (0.1, 0.54):
+                    p.drawRoundedRect(QRectF(x + w * gx, y + h * gy,
+                                             w * 0.36, h * 0.36), 1.5, 1.5)
+        elif self._icon_kind == "debug":
+            p.drawRoundedRect(QRectF(x + w * 0.08, y + h * 0.14,
+                                     w * 0.84, h * 0.72), 2.5, 2.5)
+            path = QPainterPath()
+            path.moveTo(x + w * 0.28, y + h * 0.36)
+            path.lineTo(x + w * 0.46, y + h * 0.5)
+            path.lineTo(x + w * 0.28, y + h * 0.64)
+            p.drawPath(path)
+            p.drawLine(int(x + w * 0.54), int(y + h * 0.64),
+                       int(x + w * 0.74), int(y + h * 0.64))
+        elif self._icon_kind == "firmware":
+            # 固件升级：向上箭头 + 底座
+            path = QPainterPath()
+            path.moveTo(x + w * 0.5, y + h * 0.82)
+            path.lineTo(x + w * 0.5, y + h * 0.22)
+            path.moveTo(x + w * 0.28, y + h * 0.44)
+            path.lineTo(x + w * 0.5, y + h * 0.22)
+            path.lineTo(x + w * 0.72, y + h * 0.44)
+            p.drawPath(path)
+            p.drawLine(int(x + w * 0.18), int(y + h * 0.88),
+                       int(x + w * 0.82), int(y + h * 0.88))
+        elif self._icon_kind == "chip":
+            # 芯片烧录：芯片主体 + 四周引脚
+            p.drawRoundedRect(QRectF(x + w * 0.28, y + h * 0.28,
+                                     w * 0.44, h * 0.44), 2, 2)
+            for k in (0.4, 0.6):
+                p.drawLine(int(x + w * k), int(y + h * 0.08),
+                           int(x + w * k), int(y + h * 0.28))
+                p.drawLine(int(x + w * k), int(y + h * 0.72),
+                           int(x + w * k), int(y + h * 0.92))
+                p.drawLine(int(x + w * 0.08), int(y + h * k),
+                           int(x + w * 0.28), int(y + h * k))
+                p.drawLine(int(x + w * 0.72), int(y + h * k),
+                           int(x + w * 0.92), int(y + h * k))
+        elif self._icon_kind == "about":
+            # 关于：信息圆圈 + i
+            p.drawEllipse(QRectF(x + w * 0.08, y + h * 0.08, w * 0.84, h * 0.84))
+            p.drawLine(int(x + w * 0.5), int(y + h * 0.44),
+                       int(x + w * 0.5), int(y + h * 0.72))
+            p.setBrush(color)
+            p.drawEllipse(QRectF(x + w * 0.5 - 1.5, y + h * 0.26, 3, 3))
+            p.setBrush(Qt.NoBrush)
+        elif self._icon_kind == "static":
+            # 静态压测试：压力表盘 + 指针 + 刻度
+            p.drawEllipse(QRectF(x + w * 0.08, y + h * 0.08, w * 0.84, h * 0.84))
+            path = QPainterPath()
+            path.moveTo(x + w * 0.5, y + h * 0.5)
+            path.lineTo(x + w * 0.74, y + h * 0.3)
+            p.drawPath(path)
+            p.setBrush(color)
+            p.drawEllipse(QRectF(x + w * 0.5 - 1.5, y + h * 0.5 - 1.5, 3, 3))
+            p.setBrush(Qt.NoBrush)
+            for k in (0.3, 0.5, 0.7):
+                p.drawLine(int(x + w * k), int(y + h * 0.16),
+                           int(x + w * k), int(y + h * 0.22))
+        else:
+            # 慢气阀测试：压力下降曲线
+            path = QPainterPath()
+            path.moveTo(x + w * 0.1, y + h * 0.28)
+            path.lineTo(x + w * 0.48, y + h * 0.28)
+            path.lineTo(x + w * 0.66, y + h * 0.46)
+            path.lineTo(x + w * 0.8, y + h * 0.76)
+            path.lineTo(x + w * 0.92, y + h * 0.76)
+            p.drawPath(path)
+            p.drawLine(int(x + w * 0.1), int(y + h * 0.88),
+                       int(x + w * 0.92), int(y + h * 0.88))
 
 
 class ShrinkLabel(QLabel):

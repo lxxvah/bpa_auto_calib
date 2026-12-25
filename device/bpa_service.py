@@ -19,6 +19,17 @@ StaticPressureCallback = CFUNCTYPE(None, c_int, c_double, c_int)
 SamplingCallback = CFUNCTYPE(None, c_double)
 
 
+class HWInformation(Structure):
+    """BPA700 硬件/固件版本结构（用于报告中的仪器信息）。"""
+    _fields_ = [
+        ("FWMajorVersion", c_int),
+        ("FWMinorVersion", c_int),
+        ("FWBuildVersion", c_int),
+        ("HWMajorVersion", c_int),
+        ("HWMinorVersion", c_int),
+    ]
+
+
 def get_lib_path():
     lib_base = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "sdk"))
     if platform.system() == "Windows":
@@ -59,6 +70,7 @@ class BPAService:
         self._sdk = cdll.LoadLibrary(get_lib_path())
         self.is_connected = False
         self._sampling_q = queue.Queue()
+        self._last_sample_ts = 0.0   # 最近一次采样回调时间，用于检测采样停摆
         self._stable_evt = threading.Event()
         self._finish_evt = threading.Event()
         self.current_pressure = 0.0
@@ -80,6 +92,7 @@ class BPAService:
         self._static_cb = StaticPressureCallback(self._on_static)
 
         self._init_done = False
+        self._connect_cancel = threading.Event()
 
     # ------------------------------------------------------------------
     # SDK 能力封装：BPAEnableAirPort 只改本地阀门掩码，
@@ -140,6 +153,15 @@ class BPAService:
         stable_since = None
         aborted_at = None
         while time.time() < deadline:
+            # 采样停摆后压力值不会再更新，继续等只会空等满超时
+            if self._last_sample_ts > 0 and (time.time() - self._last_sample_ts) > 2.0:
+                self.ui_q.put(("progress",
+                               f"❌ BPA700 实时采样已停摆"
+                               f"（{time.time() - self._last_sample_ts:.1f}s 无新数据），"
+                               f"当前显示的 {pressure:.1f} mmHg 是冻结值"))
+                if self.use_fast_valve:
+                    self._apply_valve(self.deflate_valve, False)
+                return False, pressure
             pressure = self.current_pressure
             if pressure <= self.zero_threshold:
                 if stable_since is None:
@@ -165,6 +187,20 @@ class BPAService:
             # 只在常压下归零，避免把残压错当成零点
             self._sdk_call("BPARebaseZero", True)
         return ok, pressure
+
+    def sampling_alive(self, max_gap=2.0):
+        """实时采样回调是否仍在刷新；长时间无新样本说明采样通道已停摆。"""
+        if not self.is_connected or not self._sampling_active:
+            return False
+        if self._last_sample_ts <= 0:
+            return False
+        return (time.time() - self._last_sample_ts) <= float(max_gap)
+
+    def sample_age(self):
+        """距最近一次采样回调的秒数（从未收到样本时返回 inf）。"""
+        if self._last_sample_ts <= 0:
+            return float("inf")
+        return time.time() - self._last_sample_ts
 
     def _stable_pressure(self, secs=None, abort_evt=None):
         """在 secs 秒内多次读取当前压力并取均值（不依赖采样队列）。"""
@@ -201,6 +237,12 @@ class BPAService:
         返回 (是否归零成功, 最终压力)。
         """
         t0 = time.time()
+        # 采样停摆时压力读数冻结，任何"归零成功"判断都不可信，直接中止
+        if self._last_sample_ts > 0 and not self.sampling_alive():
+            self.ui_q.put(("progress",
+                           f"❌ BPA700 实时采样已停摆（{self.sample_age():.1f}s 无新数据），"
+                           f"无法确认常压零点；请断开并重新连接 BPA700（或断电重启）后再试"))
+            return False, self.current_pressure
         p = self._stable_pressure(abort_evt=abort_evt)
         self.ui_q.put(("progress",
                        f"▶ BPA 预归零检查：当前 {p:.1f} mmHg（阈值 {self.zero_threshold:.1f}）"))
@@ -253,6 +295,8 @@ class BPAService:
         return False, p
 
     def connect(self):
+        self._connect_cancel.clear()
+
         def task():
             try:
                 if not self._init_done:
@@ -265,10 +309,24 @@ class BPAService:
                         self.ui_q.put(("bpa_status", "disconnected",
                                        f"BPAInit 失败: {e}"))
                         return
+                    if self._connect_cancel.is_set():
+                        try: self._sdk.BPAFree()
+                        except Exception: pass
+                        self._init_done = False
+                        return
 
                 self.ui_q.put(("progress", "▶ 正在连接 BPA700（自动端口，超时 5000ms）..."))
                 self.ui_q.put(("bpa_status", "connecting", "连接中..."))
+                if self._connect_cancel.is_set():
+                    return
                 if self._sdk.BPAConnect(c_uint(-1), c_uint(5000)):
+                    if self._connect_cancel.is_set():
+                        try: self._sdk.BPAFree()
+                        except Exception: pass
+                        self._init_done = False
+                        with self._state_lock:
+                            self.is_connected = False
+                        return
                     with self._state_lock:
                         self.is_connected = True
                     try: self._sdk.BPASetPressureUnit(0)
@@ -286,6 +344,7 @@ class BPAService:
                     self.ui_q.put(("bpa_status", "connected", "已连接"))
                     try:
                         self._sdk.BPAStartSampling(self._sampling_cb)
+                        self._last_sample_ts = time.time()
                         with self._state_lock:
                             self._sampling_active = True
                         self.ui_q.put(("progress", "✅ BPA700 实时采样已启动"))
@@ -301,7 +360,50 @@ class BPAService:
                 self.ui_q.put(("bpa_status", "disconnected", f"连接异常: {e}"))
         threading.Thread(target=task, daemon=True).start()
 
+    def reconnect(self, timeout=20.0):
+        """断开后重新连接 BPA700 并重启实时采样（用于采样停摆恢复）。
+
+        close/connect 都是同步 SDK 调用，设备无响应时可能长时间阻塞，
+        因此在独立线程里执行并加超时保护，超时即放弃，不拖住测试线程。
+
+        返回是否在 timeout 内恢复到「已连接 + 采样持续刷新」的状态。
+        """
+        timeout = max(5.0, float(timeout))
+        self.ui_q.put(("progress", "↻ 正在重新连接 BPA700 并重启实时采样..."))
+        done = threading.Event()
+        result = {"ok": False}
+
+        def task():
+            try:
+                try:
+                    self.close()
+                except Exception:
+                    pass
+                time.sleep(0.5)
+                self.connect()
+                deadline = time.time() + timeout - 1.0
+                while time.time() < deadline:
+                    with self._state_lock:
+                        active = self._sampling_active
+                    if self.is_connected and active and self.sampling_alive():
+                        result["ok"] = True
+                        return
+                    time.sleep(0.2)
+            except Exception as e:
+                self.ui_q.put(("progress", f"❌ 重连异常: {e}"))
+            finally:
+                done.set()
+
+        threading.Thread(target=task, daemon=True).start()
+        if not done.wait(timeout):
+            self.ui_q.put(("progress",
+                           f"❌ BPA700 重连超时（{timeout:.0f}s 内 SDK 无响应），"
+                           f"请断电重启 BPA700 后再连接"))
+            return False
+        return bool(result["ok"])
+
     def close(self):
+        self._connect_cancel.set()
         with self._state_lock:
             self._sampling_active = False
         for fn in ("BPAStopSampling", "BPAStopTest", "BPAFree"):
@@ -324,6 +426,7 @@ class BPAService:
             pass
 
     def _on_sample(self, data):
+        self._last_sample_ts = time.time()
         self.current_pressure = data
         with self._state_lock:
             active = self._sampling_active
@@ -401,6 +504,79 @@ class BPAService:
         try: self._sdk.BPAStopTest()
         except Exception: pass
         return False
+
+    def bleed_to(self, target, abort_evt=None, tolerance=1.0, timeout=120.0):
+        """打开慢气阀放气，逼近目标压力后关阀（静态压测试的降压法使用）。
+
+        先从高压侧用快阀点动粗放到目标附近，再用慢气阀精细逼近，避免长时间等待。
+        返回 (是否到达, 最终压力)。
+        """
+        with self._state_lock:
+            if not self.is_connected:
+                return False, self.current_pressure
+        fast_valve = 3   # BPAValve.FastValve
+        slow_valve = 4   # BPAValve.SlowValve
+        deadline = time.time() + float(timeout)
+        pressure = self.current_pressure
+
+        # 粗调：快阀点动脉冲，快速接近目标（保留 25 mmHg 余量给慢阀）
+        while pressure > target + 25:
+            if time.time() >= deadline:
+                break
+            if abort_evt is not None and abort_evt.is_set():
+                break
+            self._apply_valve(fast_valve, True)
+            time.sleep(0.03 if pressure > 120 else 0.015)
+            self._apply_valve(fast_valve, False)
+            time.sleep(0.05)
+            pressure = self.current_pressure
+
+        # 精调：慢气阀连续放气到目标
+        if pressure > target + tolerance:
+            if not self._apply_valve(slow_valve, True):
+                return False, pressure
+            try:
+                while time.time() < deadline:
+                    pressure = self.current_pressure
+                    if pressure <= target + tolerance:
+                        break
+                    if abort_evt is not None and abort_evt.is_set():
+                        break
+                    time.sleep(0.01)
+            finally:
+                self._apply_valve(slow_valve, False)
+        return pressure <= target + tolerance, pressure
+
+    def get_device_summary(self):
+        """读取序列号/固件版本/采样率，供报告使用；失败项返回空串。"""
+        summary = {"sn": "", "firmware": "", "sample_rate": ""}
+        try:
+            fn = getattr(self._sdk, "BPAGetSerialNumber", None)
+            if fn is not None:
+                fn.restype = c_char_p
+                sn = fn()
+                if sn:
+                    summary["sn"] = sn.decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        try:
+            fn = getattr(self._sdk, "BPAGetHWInformation", None)
+            if fn is not None:
+                info = HWInformation()
+                if fn(byref(info)):
+                    summary["firmware"] = (
+                        f"v{info.FWMajorVersion}.{info.FWMinorVersion}."
+                        f"{info.FWBuildVersion}"
+                    )
+        except Exception:
+            pass
+        try:
+            fn = getattr(self._sdk, "BPAGetSampleRate", None)
+            if fn is not None:
+                summary["sample_rate"] = int(fn())
+        except Exception:
+            pass
+        return summary
 
     def start_trace(self):
         """开始记录压力波形（时间戳, 压力 mmHg）。"""
