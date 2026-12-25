@@ -140,17 +140,23 @@ build.bat all      :: 单文件 + 目录版 + 安装包（默认）
 
 ## 一键提交并推送（push.bat）
 
-仓库地址已内置：`https://github.com/lxxvah/bpa_auto_calib.git`（首次运行会自动 `git remote add origin`）。
+脚本会同时推送到两个仓库：
+
+- GitHub：`https://github.com/lxxvah/bpa_auto_calib.git`（remote 名 `origin`）
+- Gitee ：`https://gitee.com/lxxvah/bpa_auto_calib.git`（remote 名 `gitee`）
+
+首次运行会自动 `git remote add origin` / `git remote add gitee`；两个仓库都会先做连通性预检，任一失败不影响另一个，最终汇总结果。
 
 ```bat
-push.bat                         :: 自动识别改动、自动生成更新点、提交并推送 main
+push.bat                         :: 自动识别改动、生成更新点、提交并推送两个仓库
 push.bat "fix: 修复泄压逻辑"      :: 使用自定义标题
 push.bat --dry                   :: 只预览生成的更新点，不提交、不推送
-push.bat -url ^<仓库地址^>        :: 临时更换远程仓库地址
+push.bat -url ^<地址^>            :: 临时更换 GitHub 仓库地址
+push.bat -url2 ^<地址^>           :: 临时更换 Gitee 仓库地址
 push.bat -proxy ^<代理地址^>      :: 本次走代理，例如 http://127.0.0.1:7890
 ```
 
-脚本流程：**远程预检 → 暂存 → 生成更新点并提交（无改动则跳过，直接推送已有提交）→ 推送**。
+脚本流程：**双仓库预检 → 暂存 → 生成更新点并提交（无改动则跳过，直接推送已有提交）→ 依次推送 GitHub、Gitee**。
 
 自动生成的提交说明示例：
 
@@ -171,6 +177,7 @@ chore: 自动更新 2026-12-25 11:08
 | `Repository not found` | 公开仓库该提示多为**用户名/仓库名与实际不一致**；私有仓库未登录也会返回同一提示 | 到 GitHub 仓库页复制 HTTPS 地址，用 `push.bat -url <地址>` 推送；私有仓库需先配置 PAT 或 Git Credential Manager |
 | `Could not connect to github.com:443` / `timed out` | 网络无法直连 GitHub | 用 `push.bat -proxy http://127.0.0.1:7890`，或一次性配置 `git config --global http.proxy http://127.0.0.1:7890` |
 | `invalid path 'nul'` | 目录里存在名为 `nul` 的非法文件 | 执行 `del "\\?\<项目路径>\nul"` 后重试 |
+| Gitee 提示 `Incorrect username or password (access token)` | Gitee 凭据过期或密码登录已不可用 | 在「Windows 凭据管理器」删除 `gitee.com` 条目，重新运行并输入账号 + 私人令牌（Gitee 设置 → 私人令牌） |
 
 说明：
 
