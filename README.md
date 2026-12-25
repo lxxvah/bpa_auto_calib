@@ -140,13 +140,17 @@ build.bat all      :: 单文件 + 目录版 + 安装包（默认）
 
 ## 一键提交并推送（push.bat）
 
-仓库地址已内置：`https://github.com/1xxvah/bpa_auto_calib.git`（首次运行会自动 `git remote add origin`）。
+仓库地址已内置：`https://github.com/lxxvah/bpa_auto_calib.git`（首次运行会自动 `git remote add origin`）。
 
 ```bat
-push.bat                :: 自动识别改动、自动生成更新点、提交并推送 main
-push.bat "fix: 修复泄压逻辑"   :: 使用自定义标题
-push.bat --dry          :: 只预览生成的更新点，不提交、不推送
+push.bat                         :: 自动识别改动、自动生成更新点、提交并推送 main
+push.bat "fix: 修复泄压逻辑"      :: 使用自定义标题
+push.bat --dry                   :: 只预览生成的更新点，不提交、不推送
+push.bat -url ^<仓库地址^>        :: 临时更换远程仓库地址
+push.bat -proxy ^<代理地址^>      :: 本次走代理，例如 http://127.0.0.1:7890
 ```
+
+脚本流程：**远程预检 → 暂存 → 生成更新点并提交（无改动则跳过，直接推送已有提交）→ 推送**。
 
 自动生成的提交说明示例：
 
@@ -160,12 +164,19 @@ chore: 自动更新 2026-12-25 11:08
 - 报告生成：html_pdf.py、report_manager.py、report_paths.py
 ```
 
+推送失败时的排查指引（脚本会自动区分并给出提示）：
+
+| 报错 | 原因 | 处理 |
+| --- | --- | --- |
+| `Repository not found` | 公开仓库该提示多为**用户名/仓库名与实际不一致**；私有仓库未登录也会返回同一提示 | 到 GitHub 仓库页复制 HTTPS 地址，用 `push.bat -url <地址>` 推送；私有仓库需先配置 PAT 或 Git Credential Manager |
+| `Could not connect to github.com:443` / `timed out` | 网络无法直连 GitHub | 用 `push.bat -proxy http://127.0.0.1:7890`，或一次性配置 `git config --global http.proxy http://127.0.0.1:7890` |
+| `invalid path 'nul'` | 目录里存在名为 `nul` 的非法文件 | 执行 `del "\\?\<项目路径>\nul"` 后重试 |
+
 说明：
 
 - 改动按模块归纳（界面交互 / 校准引擎 / 设备通信 / 报告生成 / 配置 / 测试 / 工具 / 文档截图等）
-- 推送前如与远程有差异，会自动 `git pull --rebase` 后重试
+- 远程有新提交导致推送被拒时，会自动 `git pull --rebase` 后重试；冲突需手动解决
 - 首次推送需要 GitHub 登录凭据（推荐安装 Git Credential Manager，或使用 Personal Access Token）
-- 若提示「暂存失败 / invalid path 'nul'」，说明目录里存在名为 `nul` 的非法文件，可用 `del "\\?\<项目路径>\nul"` 删除后再执行
 
 ## 版本管理
 
