@@ -280,6 +280,13 @@ echo        - 确认地址：GitHub 为 https://github.com/lxxvah/bpa_auto_calib.git
 echo                    Gitee  为 https://gitee.com/lxxvah/bpa_auto_calib.git
 echo        - Repository not found：地址不对，或私有仓库未登录
 echo        - Could not connect / timed out：网络问题，可用 push.bat -proxy ^<代理^>
+echo        - 若提示 Authentication failed / Incorrect username or password：
+echo          · 清理旧凭据后重试：printf "protocol=https
+host=gitee.com
+
+" ^| git credential reject
+echo          · Gitee 密码请使用「私人令牌」，不要使用登录密码
+echo          · 或改用 SSH：git remote set-url gitee git@gitee.com:lxxvah/bpa_auto_calib.git
 goto :fail
 
 :cleanup
